@@ -1,0 +1,32 @@
+[package]
+name = "mercury-codec"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mercury-core = { path = "../core" }
+adler2 = "2"
+base64 = "0.22"
+ciborium = "0.2"
+crc = "3"
+csv = "1"
+flate2 = "1.1.11"
+hex = "0.4"
+hmac = "0.12"
+lz4_flex = "0.13"
+md-5 = "0.10"
+percent-encoding = "2"
+rayon = "1"
+regex = "1"
+rmp-serde = "1"
+serde = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+sha1 = "0.10"
+sha2 = "0.10"
+sm3 = "0.4"
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+zstd = { version = "0.13", default-features = false }

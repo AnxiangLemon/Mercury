@@ -1,0 +1,196 @@
+/* 暗色层级与浮层：使用不透明表面保持稳定对比度 */
+
+:root.dark {
+  --glass-highlight: transparent;
+  --glass-border: var(--border-color);
+  --card-radius: 10px;
+  --card-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+  --surface-card: var(--input-bg);
+  --surface-card-hover: var(--btn-hover);
+}
+
+.app-wrapper {
+  position: relative;
+}
+
+.app-wrapper.dark {
+  isolation: isolate;
+}
+
+/* 中性底色不再叠加主色光晕或网格。 */
+.app-wrapper.dark .app-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: var(--app-backdrop-base);
+}
+
+.app-wrapper > :not(.app-backdrop) {
+  position: relative;
+}
+
+.app-main {
+  z-index: 1;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.title-bar {
+  z-index: 100;
+}
+
+.nav-container {
+  z-index: 90;
+}
+
+.footer {
+  z-index: 80;
+}
+
+.app-wrapper.dark .title-bar,
+.app-wrapper.dark .nav-container,
+.app-wrapper.dark .footer,
+.app-wrapper.dark .content-section {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.app-wrapper.dark .title-bar,
+.app-wrapper.dark .nav-container,
+.app-wrapper.dark .footer {
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+}
+
+.app-wrapper.dark .content-section {
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
+  border-top-color: var(--glass-border) !important;
+}
+
+.app-wrapper.dark .title-bar {
+  border-bottom-color: var(--glass-border) !important;
+}
+
+.app-wrapper.dark .nav-container {
+  border-bottom-color: var(--glass-border) !important;
+}
+
+.app-wrapper.dark .footer {
+  border-top-color: var(--glass-border) !important;
+}
+
+:root.dark .el-notification.app-toast {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid var(--glass-border);
+  box-shadow: none;
+}
+
+:root.dark .context-menu {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: var(--glass-border);
+  box-shadow: none;
+}
+
+.app-wrapper.dark .picker-panel {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  border-color: var(--glass-border) !important;
+  background: var(--menu-bg);
+}
+
+/* 模态：实心底，避免半透明 + 模糊导致状态栏提示难以辨认 */
+:root.dark .el-overlay {
+  background-color: rgba(0, 0, 0, 0.52) !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root.dark .el-dialog {
+  background: var(--dialog-solid-bg, #181b1b) !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none !important;
+  filter: none !important;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+:root.dark .el-dialog__header {
+  border-bottom: 1px solid var(--border-color);
+  margin-right: 0;
+  padding-bottom: 12px;
+}
+
+:root.dark .el-dialog__footer {
+  border-top: 1px solid var(--border-color);
+  padding-top: 12px;
+}
+
+.app-wrapper.dark .mercury-message-box {
+  border-color: var(--glass-border) !important;
+}
+
+:root.dark .el-overlay.is-message-box .el-message-box {
+  background: var(--dialog-solid-bg, #181b1b) !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none !important;
+  filter: none !important;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+}
+
+.app-wrapper.dark .el-textarea__inner,
+.app-wrapper.dark .el-input__wrapper,
+.app-wrapper.dark .el-tree,
+.app-wrapper.dark .el-tree-v2,
+.app-wrapper.dark .el-vl-tree {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-wrapper.dark .app-backdrop {
+    background: var(--app-backdrop-base);
+  }
+
+  .app-wrapper.dark .app-backdrop::after {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .app-wrapper.dark .title-bar,
+  .app-wrapper.dark .nav-container,
+  .app-wrapper.dark .footer,
+  .app-wrapper.dark .content-section,
+  .app-wrapper.dark .picker-panel,
+  .app-wrapper.dark .mercury-message-box,
+  :root.dark .context-menu,
+  :root.dark .el-dialog,
+  :root.dark .el-overlay,
+  :root.dark .el-overlay.is-message-box .el-message-box,
+  .app-wrapper.dark .el-textarea__inner,
+  .app-wrapper.dark .el-input__wrapper,
+  .app-wrapper.dark .el-tree,
+  .app-wrapper.dark .el-tree-v2,
+  .app-wrapper.dark .el-vl-tree {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  :root.dark .el-dialog,
+  :root.dark .el-overlay.is-message-box .el-message-box {
+    background: var(--dialog-solid-bg, #141c1b) !important;
+  }
+
+  :root.dark .el-overlay {
+    background-color: rgba(0, 0, 0, 0.55) !important;
+  }
+}

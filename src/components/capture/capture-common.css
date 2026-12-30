@@ -1,0 +1,160 @@
+/* 抓包 / sniff 数据面板 — 统一字体与字号 */
+.capture-container,
+.capture-nic,
+.sniff-proxy,
+.dissect-session-panel {
+  --sniff-font: var(--font-sans);
+  --sniff-font-mono: var(--font-mono);
+  --sniff-fs-xs: 12px;   /* 角标、计数、极次要 */
+  --sniff-fs-sm: 13px;   /* 表头、提示、次要信息 */
+  --sniff-fs: 14px;      /* 正文、列表行、字段值 */
+  --sniff-fs-lg: 16px;   /* 面板标题 */
+  --sniff-fs-title: 18px; /* 详情主标题 */
+  /* 收/发方向角标 */
+  --capture-dir-in: #059669;
+  --capture-dir-out: #2563eb;
+  font-family: var(--sniff-font);
+  font-size: var(--sniff-fs);
+  line-height: 1.45;
+}
+
+:root.dark :is(.capture-container, .capture-nic, .sniff-proxy, .dissect-session-panel) {
+  --capture-dir-in: #34d399;
+  --capture-dir-out: #60a5fa;
+}
+
+/* 列表/表格：表头与单元格同一字体、同一字号（等宽仅留给 Hex / 原始载荷） */
+.capture-container .el-table-v2__header-cell,
+.capture-container .el-table-v2__row-cell,
+.capture-container .el-table th.el-table__cell,
+.capture-container .el-table td.el-table__cell,
+.nic-conn-table .el-table-v2__header-cell,
+.nic-conn-table .el-table-v2__row-cell,
+.sniff-table-v2 .el-table-v2__header-cell,
+.sniff-table-v2 .el-table-v2__row-cell,
+.dissect-session-panel .dsp-list-columns,
+.dissect-session-panel .dsp-row {
+  font-family: var(--sniff-font);
+  font-size: var(--sniff-fs);
+}
+
+.capture-container .conn-time,
+.capture-container .conn-stat,
+.capture-container .conn-endpoint,
+.capture-container .kind-badge,
+.capture-container .method-tag,
+.capture-container .packet-time,
+.capture-container .packet-size,
+.capture-nic .conn-time,
+.capture-nic .conn-stat,
+.capture-nic .conn-endpoint,
+.capture-nic .kind-badge,
+.capture-nic .packet-time,
+.capture-nic .packet-size,
+.sniff-proxy .method-tag,
+.dissect-session-panel .dsp-row-time,
+.dissect-session-panel .dsp-row-cgi,
+.dissect-session-panel .dsp-row-label,
+.dissect-session-panel .dsp-row-size {
+  font-family: var(--sniff-font) !important;
+  font-size: var(--sniff-fs) !important;
+}
+
+/* 原始数据 / Hex：全局等宽 */
+.capture-container .hex-range-viewer,
+.capture-nic .hex-range-viewer,
+.dissect-session-panel .dsp-head-value {
+  font-family: var(--sniff-font-mono);
+}
+
+/* Body 编辑器沿用 Data 编辑框原样式 */
+.dissect-session-panel .dsp-body-editor .full-textarea {
+  font-family: 'Fira Code Retina', 'JetBrains Mono', 'Cascadia Code', 'Consolas', 'Monaco', 'Inconsolata',
+    'Source Code Pro', 'Courier New', 'Droid Sans Mono', system-ui !important;
+  font-size: var(--ui-base-font-size);
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.protocol-tree {
+  font-family: var(--sniff-font);
+}
+
+/* Element Plus small 控件跟上面的尺度对齐，避免工具栏仍偏小 */
+.capture-container .el-button--small,
+.capture-container .el-radio-button__inner,
+.capture-nic .el-button--small,
+.capture-nic .el-radio-button__inner,
+.sniff-proxy .el-button--small,
+.sniff-proxy .el-radio-button__inner,
+.dissect-session-panel .el-button--small {
+  font-size: var(--sniff-fs-sm);
+}
+
+.capture-container .el-input--small .el-input__inner,
+.capture-container .el-select--small .el-select__wrapper,
+.capture-container .el-select--small .el-select__selected-item,
+.capture-nic .el-input--small .el-input__inner,
+.capture-nic .el-select--small .el-select__wrapper,
+.sniff-proxy .el-input--small .el-input__inner,
+.sniff-proxy .el-select--small .el-select__wrapper {
+  font-size: var(--sniff-fs-sm);
+}
+
+.capture-container .el-tag--small,
+.capture-nic .el-tag--small,
+.sniff-proxy .el-tag--small {
+  font-family: var(--sniff-font);
+  font-size: var(--sniff-fs-sm);
+}
+
+/* 抓包组件共享样式 */
+
+.toolbar-left,
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Shared capture selection and numeric alignment. */
+.capture-workbench {
+  --capture-selection: var(--primary-muted-bg-strong);
+  --capture-selection-edge: var(--primary-color);
+  --capture-rule: color-mix(in srgb, var(--border-color) 50%, transparent);
+}
+.capture-workbench .el-table-v2__row-cell,
+.capture-workbench .el-table-v2__header-cell {
+  border-bottom: 1px solid var(--capture-rule);
+  font-variant-numeric: tabular-nums;
+}
+.capture-workbench .el-table-v2__row { border-bottom-color: var(--capture-rule); }
+.capture-workbench .nic-conn-table .nic-row-active .el-table-v2__row-cell,
+.capture-workbench .sniff-table-v2 .sniff-row-active .el-table-v2__row-cell,
+.capture-workbench .sniff-table-v2 .sniff-row-active:hover .el-table-v2__row-cell {
+  background: var(--capture-selection);
+}
+.capture-workbench .nic-row-active .el-table-v2__row-cell:first-child,
+.capture-workbench .sniff-row-active .el-table-v2__row-cell:first-child {
+  box-shadow: inset 3px 0 var(--capture-selection-edge);
+}
+.capture-workbench .nic-row-actions { opacity: 0; transition: opacity 100ms; }
+.capture-workbench .el-table-v2__row:hover .nic-row-actions,
+.capture-workbench .nic-row-active .nic-row-actions,
+.capture-workbench .nic-row-actions:focus-within { opacity: 1; }
+@media (hover: none) { .capture-workbench .nic-row-actions { opacity: 1; } }
+.capture-workbench .nic-conn-table .conn-stat { width: 100%; justify-content: flex-end; }
+.capture-workbench .conn-time,
+.capture-workbench .cell-time,
+.capture-workbench .cell-number { font-variant-numeric: tabular-nums; }
+.capture-workbench .subbar-metrics { flex: 0 0 auto; margin: 0 4px; }
+.capture-workbench .el-input__wrapper.is-focus { outline: none !important; box-shadow: 0 0 0 1px var(--primary-color) inset !important; }
+.capture-workbench .el-input__inner:focus { outline: none !important; box-shadow: none !important; }
+.capture-workbench .toolbar-icon-btn.is-disabled { opacity: 0.45; }
+.capture-workbench .sniff-side-body:has(> .http-body-reader) { padding-bottom: 0; }
+.capture-workbench .http-search-input:focus-within { outline: none !important; box-shadow: none !important; }
+@media (max-width: 1050px) {
+  .capture-workbench .workbench-subbar { flex-wrap: wrap; }
+}

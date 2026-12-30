@@ -1,0 +1,43 @@
+[package]
+name = "mercury-rust"
+version = "2.0.1"
+description = "Mercury - local developer toolbox"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+publish = false
+default-run = "mercury-rust"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+mercury-capture = { path = "../crates/capture" }
+mercury-mcp = { path = "../crates/mcp" }
+mercury-store = { path = "../crates/store" }
+mercury-client = { path = "../crates/client" }
+mercury-proto = { path = "../crates/proto" }
+mercury-codec = { path = "../crates/codec" }
+mercury-crypto = { path = "../crates/crypto" }
+mercury-core = { path = "../crates/core" }
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+hex = "0.4"
+open = "5"
+png = "0.18"
+rfd = "0.17"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "process", "io-util"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

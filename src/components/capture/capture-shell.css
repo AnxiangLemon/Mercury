@@ -1,0 +1,383 @@
+.capture-container {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-color);
+  color: var(--text-color);
+}
+
+/* ── 工作台顶栏 ── */
+.workbench-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 38px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border-color);
+  flex-shrink: 0;
+}
+
+.workbench-head-left {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  gap: 8px;
+  /* 不压缩到内容以下，避免模式切换与解析器按钮被右侧控件盖住 */
+  flex: 1 0 auto;
+}
+
+.workbench-dissect-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding-left: 4px;
+  margin-left: 2px;
+  border-left: 1px solid var(--border-color);
+}
+
+.http-auto-dissect-wrap {
+  display: inline-flex;
+}
+
+.capture-container .toolbar-icon-btn.auto-dissect-btn.auto-dissect-on,
+.capture-container .toolbar-icon-btn.auto-dissect-btn.auto-dissect-on:hover,
+.capture-container .toolbar-icon-btn.auto-dissect-btn.auto-dissect-on:focus {
+  --el-button-bg-color: color-mix(in srgb, var(--el-color-success) 16%, transparent);
+  --el-button-border-color: var(--el-color-success);
+  --el-button-text-color: var(--el-color-success);
+  --el-button-hover-bg-color: color-mix(in srgb, var(--el-color-success) 24%, transparent);
+  --el-button-hover-border-color: var(--el-color-success);
+  --el-button-hover-text-color: var(--el-color-success);
+  background-color: color-mix(in srgb, var(--el-color-success) 16%, transparent);
+  border-color: var(--el-color-success);
+  color: var(--el-color-success);
+}
+
+.capture-workbench .capture-mode-nav.module-subnav {
+  align-self: stretch;
+  gap: 8px;
+  padding: 0;
+  border-bottom: 0 !important;
+  overflow: visible;
+}
+
+.capture-workbench .capture-mode-nav .module-subnav-item {
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 0;
+  font-size: var(--sniff-fs, 14px);
+}
+
+.subbar-metrics {
+  flex: 1;
+  min-width: 0;
+  margin: 0 8px;
+  color: var(--secondary-text);
+  font-family: var(--sniff-font, var(--font-sans));
+  font-size: var(--sniff-fs-xs, 12px);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+
+.workbench-listen {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.workbench-nic-select {
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 420px;
+  align-items: center;
+}
+
+.workbench-head-right .workbench-nic-select {
+  margin-right: 4px;
+}
+
+.workbench-nic-select .nic-iface-label {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  line-height: 24px;
+  font-size: var(--sniff-fs, 14px);
+  color: var(--secondary-text);
+  flex-shrink: 0;
+}
+
+.workbench-iface-select {
+  flex: 1 1 320px;
+  min-width: 160px;
+  width: auto !important;
+  max-width: 360px;
+}
+
+.workbench-nic-select .workbench-iface-select .el-select__wrapper {
+  min-height: 24px;
+  height: 24px;
+}
+
+/* 网卡下拉：优先完整展开，设备过多时限制视口高度并允许滚动，避免被窗口底部裁切 */
+.nic-iface-select-popper.el-select__popper,
+.nic-iface-select-popper {
+  min-width: 360px !important;
+}
+
+.nic-iface-select-popper .el-select-dropdown__wrap,
+.nic-iface-select-popper .el-scrollbar__wrap {
+  max-height: min(460px, 68vh) !important;
+  overflow-y: auto !important;
+}
+
+.nic-iface-select-popper .el-select-dropdown__list {
+  padding: 4px !important;
+}
+
+.nic-iface-select-popper .el-select-dropdown__item {
+  height: auto !important;
+  min-height: 32px;
+  line-height: 1.35 !important;
+  padding: 6px 10px;
+  white-space: normal;
+}
+
+.nic-iface-select-popper .nic-iface-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nic-iface-select-popper .nic-iface-option-name {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--sniff-fs-sm, 13px);
+  color: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-proxy-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-right: 0;
+}
+
+.workbench-proxy-actions .el-button + .el-button {
+  margin-left: 0;
+}
+
+.nic-search-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 0;
+  min-width: 0;
+  flex: 1;
+}
+
+.nic-tools-actions,
+.http-tools-actions {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+/* 与顶部工具栏图标按钮同色：深色图标 + 透明底（不用 type=primary，避免白字透明底） */
+.capture-container .toolbar-icon-btn {
+  --el-button-bg-color: transparent;
+  --el-button-border-color: var(--border-color);
+  --el-button-text-color: var(--text-color);
+  --el-button-hover-text-color: var(--text-color);
+  --el-button-hover-bg-color: var(--btn-hover);
+  --el-button-hover-border-color: var(--border-color);
+  color: var(--text-color);
+}
+
+.capture-container .toolbar-icon-btn.is-filter-active {
+  --el-button-bg-color: var(--primary-muted-bg);
+  --el-button-border-color: var(--primary-muted-border);
+  --el-button-text-color: var(--primary-text-color);
+  --el-button-hover-bg-color: var(--primary-muted-bg-strong);
+  --el-button-hover-border-color: var(--primary-muted-border);
+  --el-button-hover-text-color: var(--primary-text-color);
+  color: var(--primary-text-color);
+}
+
+.workbench-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  justify-content: flex-end;
+  flex-shrink: 1;
+}
+
+/* ── 当前模式工具与筛选栏 ── */
+.workbench-subbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-color);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.view-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--secondary-text);
+}
+
+.view-dot.running {
+  background: var(--el-color-success);
+}
+
+.subbar-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 920px) {
+  .workbench-subbar {
+    align-items: stretch;
+    flex-wrap: wrap;
+  }
+
+  .subbar-filters {
+    flex-basis: 100%;
+  }
+}
+
+.nic-filter-input {
+  width: auto;
+  flex: 1;
+  min-width: 150px;
+  max-width: none;
+}
+
+.http-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.http-filter-bar .http-filter-select {
+  width: 168px;
+  min-width: 120px;
+  max-width: 45vw;
+  flex: 0 1 168px;
+}
+
+/* 下拉列表固定在下方展开，高度取窗口的 68%，既不超出窗口也不会被挤到侧边 */
+.http-filter-popper .el-select-dropdown__wrap {
+  max-height: 68vh !important;
+}
+
+.http-filter-popper .el-select-dropdown__item {
+  height: 30px;
+  line-height: 30px;
+}
+
+.http-filter-popper .el-select-group__title {
+  padding: 4px 12px;
+  line-height: 22px;
+}
+
+.http-filter-bar .http-search-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.http-filter-bar .http-search-input {
+  width: 100%;
+  min-width: 180px;
+  max-width: none;
+}
+
+.http-filter-bar .filter-count {
+  opacity: 0.85;
+  font-size: var(--sniff-fs-xs, 12px);
+}
+
+.filter-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.nic-panel,
+.proxy-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.proxy-panel[style*='display: none'],
+.nic-panel[style*='display: none'] {
+  display: none !important;
+}
+
+.capture-container .el-collapse,
+.capture-container .el-collapse-item__header,
+.capture-container .el-collapse-item__wrap,
+.capture-container .el-collapse-item__content {
+  background-color: var(--bg-color) !important;
+  color: var(--editor-text-color) !important;
+  border-color: var(--border-color) !important;
+}
+
+.capture-container .el-dialog {
+  background-color: var(--bg-color) !important;
+}
+
+.capture-container .el-dialog__title {
+  color: var(--editor-text-color) !important;
+}
+
+.capture-container .el-descriptions__label {
+  background-color: var(--input-bg) !important;
+  color: var(--secondary-text) !important;
+}
+
+.capture-container .el-descriptions__content {
+  color: var(--editor-text-color) !important;
+}
+
+.capture-container .el-table th.el-table__cell {
+  background-color: var(--input-bg) !important;
+  color: var(--editor-text-color) !important;
+}
+
+.capture-container .el-table td.el-table__cell {
+  background-color: var(--bg-color) !important;
+  color: var(--editor-text-color) !important;
+}
+

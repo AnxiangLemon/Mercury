@@ -1,0 +1,34 @@
+{
+  "exportSchema": "mercury-sniff-sessions",
+  "version": 3,
+  "sessions": [
+    {
+      "timestamp": "2026-05-01T06:10:00.000Z",
+      "url": "https://app.example.invalid/v1/list",
+      "method": "GET",
+      "httpVersion": "HTTP2",
+      "statusCode": 200,
+      "duration": 90,
+      "contentType": "application/json",
+      "responseSize": 640
+    },
+    {
+      "timestamp": "2026-05-01T06:10:02.100Z",
+      "url": "https://app.example.invalid/v1/list",
+      "method": "GET",
+      "httpVersion": "HTTP2",
+      "statusCode": 503,
+      "duration": 810,
+      "contentType": "application/json",
+      "responseSize": 53
+    },
+    {
+      "timestamp": "2026-05-01T06:10:06.000Z",
+      "url": "https://app.example.invalid/v1/config",
+      "method": "GET",
+      "httpVersion": "HTTP1",
+      "statusCode": 0,
+      "duration": 3000
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "id": "format-tools",
+  "label": "Format Tools",
+  "executable": "format-tools.exe",
+  "codecTools": [
+    {
+      "id": "normalize",
+      "label": "Normalize",
+      "choices": [
+        {
+          "id": "letterCase",
+          "label": "大小写",
+          "values": [
+            {
+              "value": "upper",
+              "label": "大写"
+            },
+            {
+              "value": "lower",
+              "label": "小写"
+            }
+          ]
+        }
+      ],
+      "actions": [
+        {
+          "id": "normalize",
+          "label": "转换",
+          "successMessage": "转换完成"
+        }
+      ],
+      "canSwap": true
+    }
+  ],
+  "dataActions": [
+    {
+      "id": "normalize-lower",
+      "label": "转小写",
+      "action": "normalize",
+      "options": {
+        "letterCase": "lower"
+      },
+      "successMessage": "转换完成"
+    }
+  ]
+}

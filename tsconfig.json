@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": [],
+    "paths": { "@/*": ["./src/*"] },
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    // 存量 JS 先检查可推导的类型；补完 JSDoc 的目录再逐步打开
+    "noImplicitAny": false,
+    "strictNullChecks": false,
+    "useUnknownInCatchVariables": false,
+    "skipLibCheck": true
+  },
+  "vueCompilerOptions": {
+    "checkUnknownComponents": true,
+    "checkUnknownDirectives": true,
+    "checkUnknownProps": true,
+    "checkUnknownEvents": true,
+    "dataAttributes": ["data-*"]
+  },
+  "include": ["src/**/*.d.ts", "src/**/*.js", "src/**/*.vue"]
+}
