@@ -447,15 +447,33 @@ async fn har_separates_waiting_for_headers_from_receiving_a_stream() {
         resume.await.unwrap();
         conn.write_all(b"1\r\nb\r\n0\r\n\r\n").await.unwrap();
     };
-    let consumer = async {
-        let response = client.get(f.url("/slow-headers")).send().await.unwrap();
-        assert_eq!(response.bytes().await.unwrap(), "yes");
-        let mut response = client.get(f.url("/slow-body")).send().await.unwrap();
-        assert_eq!(response.chunk().await.unwrap().unwrap(), "a");
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        release.send(()).unwrap();
-        assert_eq!(response.bytes().await.unwrap(), "b");
-    };
+    let consumer =
+        async {
+            let response = client.get(f.url("/slow-headers")).send().await.unwrap();
+            assert_eq!(response.bytes().await.unwrap(), "yes");
+            let mut response = client.get(f.url("/slow-body")).send().await.unwrap();
+            assert_eq!(response.chunk().await.unwrap().unwrap(), "a");
+            // Hold the rest of this ordinary (non-SSE) response until the first
+            // progress update. Its initial body timestamp must already be visible.
+            let partial =
+                loop {
+                    if let Some(entry) = f.service.proxy.get_captures().iter().find(|row| {
+                        row.path == "/slow-body" && row.streaming && row.response_size == 1
+                    }) {
+                        break f.service.proxy.get_detail(&entry.id).unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                };
+            let observed = partial.timings.unwrap();
+            let first = observed
+                .first_body
+                .expect("no first-body observation in live HTTP detail");
+            assert!((partial.duration - observed.receive..=partial.duration).contains(&first));
+            release.send(()).unwrap();
+            assert_eq!(response.bytes().await.unwrap(), "b");
+            let finished = f.service.proxy.get_detail(&partial.id).unwrap();
+            assert_eq!(finished.timings.unwrap().first_body, Some(first));
+        };
     timeout(LIMIT, async { tokio::join!(backend, consumer) })
         .await
         .unwrap();

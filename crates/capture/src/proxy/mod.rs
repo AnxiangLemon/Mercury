@@ -20,8 +20,8 @@ use crate::rules::{CompiledEdit, RequestRuleOutcome, edit_body, plan_request, pl
 use crate::settings::{
     ActiveSettings, SniffSettings, compile_settings, load_settings, save_settings, strip_port,
 };
-use crate::storage::CaptureStore;
 use crate::storage::search::{SearchQuery, SearchResult, search_captures};
+use crate::storage::{CaptureStore, StreamProgress};
 use crate::sysproxy::SystemProxy;
 use crate::types::{
     CapturePage, CapturePartChunk, CaptureRequest, CaptureStatus, CaptureSummary,
@@ -1978,9 +1978,15 @@ impl CaptureManager {
                         break;
                     },
                     _ = tokio::time::sleep_until(next_progress), if dirty => {
-                        let prefix = is_sse.then_some(sample.bytes.as_slice());
-                        if let Some(summary) = mgr.store.update_stream_progress(&id, started.elapsed().as_millis() as i64,
-                            sample.total, sample.total > sample.bytes.len(), prefix, observer.as_ref().map(|o| o.stats.as_ref())) {
+                        let progress = StreamProgress {
+                            duration: started.elapsed().as_millis() as i64,
+                            wire_bytes: sample.total,
+                            truncated: sample.total > sample.bytes.len(),
+                            preview: is_sse.then_some(sample.bytes.as_slice()),
+                            stats: observer.as_ref().map(|o| o.stats.as_ref()),
+                            first_body: timing.and_then(|t| t.first_body_ms(started)),
+                        };
+                        if let Some(summary) = mgr.store.update_stream_progress(&id, progress) {
                             mgr.enqueue_summary(summary);
                             dirty = false;
                         }

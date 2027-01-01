@@ -101,10 +101,18 @@ export function useSniffSelection({
       return;
     }
     if (selected.value?.protocol !== 'SSE') return;
-    if (!wasShown || tab === 'res') {
+    if (tab === 'res' || (!wasShown && tab !== 'timing' && tab !== 'rules')) {
       scheduleDissectDetailRefresh(selectedId.value);
     }
   });
+
+  // 进度摘要不携带阶段耗时。首次收到正文或从事件页转入耗时页时，
+  // 只补读一次仍缺首段时间的详情，后续接收时长由摘要中的 duration 推进。
+  watch(() => {
+    const row = selected.value;
+    return active.value && sideTab.value === 'timing' && !detailLoading.value &&
+      row?.streaming && row.responseSize > 0 && row.timings?.firstBody == null ? row.id : null;
+  }, id => { if (id) scheduleDissectDetailRefresh(id); });
 
   const runWsDetailRefresh = async (id) => {
     if (!id || selectedId.value !== id || !detailVisible.value || !active.value || sideTab.value !== 'messages') return;
@@ -219,7 +227,7 @@ export function useSniffSelection({
       }
       if (
         (s.protocol === 'SSE' || selected.value.protocol === 'SSE') &&
-        active.value && sideTab.value !== 'sse' &&
+        active.value && !['sse', 'timing', 'rules'].includes(sideTab.value) &&
         (s.responseSize || 0) !== prevRespSize
       ) {
         scheduleDissectDetailRefresh(selectedId.value);

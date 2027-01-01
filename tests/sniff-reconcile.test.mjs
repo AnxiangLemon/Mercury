@@ -240,6 +240,39 @@ test('规则页保留用户在详情加载期间的选择，切换到 WS 和 SSE
   }
 })
 
+test('长响应的耗时页按需补读一次首段时间，零毫秒不算缺失', async t => {
+  const v = await selectSocket(t)
+  let calls = 0
+  for (const [seq, protocol] of [[2,'HTTP'],[3,'SSE']]) {
+    const session = (rev, n) => row(seq, rev, { protocol, streaming:true, responseSize:n, duration:n })
+    const initial = session(10, 0)
+    ui.applySniffBatch([initial])
+    mock.detail = () => ({ ...initial, timings: { wait:0 } })
+    await v.onRowClick(initial)
+    if (protocol === 'HTTP') v.sideTab.value = 'timing'
+    await settle()
+    const before = calls
+    mock.detail = () => { calls++; return { ...session(11, 1), timings: { wait:0, firstBody:0 } } }
+    v.applySessionBatch([session(11, 1)])
+    await settle()
+    if (protocol === 'SSE') {
+      t.mock.timers.tick(200)
+      assert.equal(calls, before)
+      v.sideTab.value = 'timing'
+      await settle()
+    }
+    t.mock.timers.tick(200)
+    await settle()
+    assert.equal(calls, before + 1)
+    assert.equal(v.selected.value.timings.firstBody, 0)
+    v.applySessionBatch([session(12, 2)])
+    await settle()
+    t.mock.timers.tick(250)
+    await settle()
+    assert.equal(calls, before + 1)
+  }
+})
+
 test('帧增量只取上次游标之后的内容，读取期间改变选区和查看模式仍有效', async t => {
   const v = await selectSocket(t)
   const reads = []

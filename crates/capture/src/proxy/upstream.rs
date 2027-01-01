@@ -91,6 +91,11 @@ impl ExchangeTiming {
         self.first_body.get_or_insert_with(Instant::now);
     }
 
+    pub(super) fn first_body_ms(self, start: Instant) -> Option<i64> {
+        self.first_body
+            .map(|t| t.saturating_duration_since(start).as_millis() as i64)
+    }
+
     pub(super) fn phases(self, start: Instant, duration: i64) -> CaptureTimings {
         // Round offsets once, then subtract so the durations add up exactly.
         let offset = |t: Instant| t.saturating_duration_since(start).as_millis() as i64;
@@ -119,7 +124,7 @@ impl ExchangeTiming {
             ssl,
             reused: Some(self.connecting.is_none()),
             upstream_version: self.version,
-            first_body: self.first_body.map(offset),
+            first_body: self.first_body_ms(start),
             send: sent - ready,
             wait: headers - sent,
             receive: duration - headers,

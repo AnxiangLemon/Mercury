@@ -33,6 +33,16 @@ const PERSIST_VERSION: i32 = 3;
 const DEFAULT_CHUNK_BYTES: usize = 4 << 20;
 const MAX_CHUNK_BYTES: usize = 8 << 20;
 
+#[derive(Default)]
+pub(crate) struct StreamProgress<'a> {
+    pub duration: i64,
+    pub wire_bytes: usize,
+    pub truncated: bool,
+    pub preview: Option<&'a [u8]>,
+    pub stats: Option<&'a crate::types::SseStats>,
+    pub first_body: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedWsFrame {
@@ -751,17 +761,22 @@ impl CaptureStore {
         truncated: bool,
         preview: Option<&[u8]>,
     ) -> Option<CaptureSummary> {
-        self.update_stream_progress(id, duration, wire_bytes, truncated, preview, None)
+        self.update_stream_progress(
+            id,
+            StreamProgress {
+                duration,
+                wire_bytes,
+                truncated,
+                preview,
+                ..Default::default()
+            },
+        )
     }
 
     pub(crate) fn update_stream_progress(
         &self,
         id: &str,
-        duration: i64,
-        wire_bytes: usize,
-        truncated: bool,
-        preview: Option<&[u8]>,
-        stats: Option<&crate::types::SseStats>,
+        progress: StreamProgress<'_>,
     ) -> Option<CaptureSummary> {
         // A progress tick is expendable. Do not stall a Tokio worker behind
         // SQLite, a history purge or a reader doing synchronous disk I/O.
@@ -771,7 +786,14 @@ impl CaptureStore {
         if !req.streaming {
             return None;
         }
-        let mut truncated = truncated;
+        let StreamProgress {
+            duration,
+            wire_bytes,
+            mut truncated,
+            preview,
+            stats,
+            first_body,
+        } = progress;
         let old = req.stored_bytes;
         let mut retained = old - req.sse_timeline_bytes();
         if let Some(body) = preview
@@ -806,9 +828,6 @@ impl CaptureStore {
             }
         }
         if let Some(stats) = stats {
-            if let Some(t) = &mut req.timings {
-                t.first_body = stats.first_byte_ms.map(|ms| ms as i64);
-            }
             req.sse_stats
                 .get_or_insert_with(Box::default)
                 .as_mut()
@@ -822,6 +841,10 @@ impl CaptureStore {
         self.store_bytes
             .fetch_add(req.stored_bytes - old, Ordering::Relaxed);
         if let Some(t) = &mut req.timings {
+            t.first_body = t
+                .first_body
+                .or(first_body)
+                .or_else(|| stats.and_then(|s| s.first_byte_ms).map(|ms| ms as i64));
             t.receive = duration
                 .saturating_sub(req.duration.saturating_sub(t.receive))
                 .max(0);
@@ -2724,14 +2747,32 @@ mod tests {
         };
         let body = b"data:a\n\n".repeat(64);
         store
-            .update_stream_progress("sse", 10, 256, false, Some(&body[..256]), Some(&stats))
+            .update_stream_progress(
+                "sse",
+                StreamProgress {
+                    duration: 10,
+                    wire_bytes: 256,
+                    preview: Some(&body[..256]),
+                    stats: Some(&stats),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(store.store_bytes(), 512);
         store
             .store_bytes
             .store(MAX_CAPTURE_STORE_BYTES, Ordering::Relaxed);
         store
-            .update_stream_progress("sse", 20, body.len(), false, Some(&body), Some(&stats))
+            .update_stream_progress(
+                "sse",
+                StreamProgress {
+                    duration: 20,
+                    wire_bytes: body.len(),
+                    preview: Some(&body),
+                    stats: Some(&stats),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(store.store_bytes(), MAX_CAPTURE_STORE_BYTES);
         let live = store.get_detail("sse").unwrap();
@@ -2764,7 +2805,16 @@ mod tests {
         let stats = crate::types::SseStats::default();
         let publish = |sample: &[u8]| {
             store
-                .update_stream_progress("sse", 1, sample.len(), false, Some(sample), Some(&stats))
+                .update_stream_progress(
+                    "sse",
+                    StreamProgress {
+                        duration: 1,
+                        wire_bytes: sample.len(),
+                        preview: Some(sample),
+                        stats: Some(&stats),
+                        ..Default::default()
+                    },
+                )
                 .unwrap();
         };
         let text = |offset| {
