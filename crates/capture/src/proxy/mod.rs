@@ -1324,7 +1324,7 @@ impl CaptureManager {
 
     #[allow(clippy::too_many_arguments)]
     async fn record_tls_handshake_failure(
-        &self,
+        self: &Arc<Self>,
         sni: &str,
         target_port: u16,
         err: &std::io::Error,
@@ -2161,38 +2161,41 @@ impl CaptureManager {
         StreamBody::new(tokio_stream::wrappers::ReceiverStream::new(rx)).boxed()
     }
 
-    async fn record_capture(&self, cap: CaptureRequest) -> bool {
+    async fn record_capture(self: &Arc<Self>, cap: CaptureRequest) -> bool {
         if !self.store.accepts_host(&cap.host) {
             return false;
         }
         // SQLite serializes writes. Wait on the async side rather than filling
         // Tokio's blocking pool with workers waiting on the same store lock.
         let writer = self.store_writer.clone().lock_owned().await;
-        let store = self.store.clone();
+        let mgr = self.clone();
         match session::blocking(move || {
-            let _writer = writer;
-            store.upsert(cap)
-        })
-        .await
-        {
-            Ok(Some(summary)) => {
-                self.request_count.fetch_add(1, Ordering::Relaxed);
-                if self.store.is_temporary() {
-                    return true;
-                }
+            // Stop may drop the awaiting connection while this write still
+            // commits. Account for its outcome in the job that drain waits for.
+            let result = mgr.store.upsert(cap);
+            drop(writer);
+            let Some(summary) = result else {
+                mgr.monitor.rejected.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            mgr.request_count.fetch_add(1, Ordering::Relaxed);
+            if !mgr.store.is_temporary() {
                 let description = format!("{} {}", summary.method, summary.url);
                 {
-                    let mut last = self.last_request.write();
+                    let mut last = mgr.last_request.write();
                     // Older requests can finish later. Preserve the legacy description
                     // while keeping the most recent request start time for diagnostics.
                     last.description = description;
                     last.latest_at = last.latest_at.max(Some(summary.timestamp));
                 }
-                self.enqueue_summary(summary);
-                true
+                mgr.enqueue_summary(summary);
             }
-            Ok(None) => {
-                self.monitor.rejected.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
                 self.emit_warn("会话未记录，请检查存储配额及历史写入状态");
                 false
             }

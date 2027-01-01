@@ -206,8 +206,81 @@ fn disk_available(_: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use crate::proxy::session::Session;
     use crate::types::CaptureRequest;
     use crate::{CaptureService, Context};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn stop_during_commit_counts_the_admitted_request() {
+        check_stopped_write(true).await;
+    }
+
+    #[tokio::test]
+    async fn stop_during_rollback_counts_the_rejected_request() {
+        check_stopped_write(false).await;
+    }
+
+    async fn check_stopped_write(admit: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (entered, wait) = oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let gate = parking_lot::Mutex::new(Some((entered, paused)));
+        let ctx = Context::new(tmp.path().to_owned()).with_emitter(move |event, _| {
+            // Both callbacks run inside upsert, after SQLite has decided the
+            // outcome but before the blocking task returns to its caller.
+            if matches!(event, "sniff-history-pruned" | "sniff-capture-warn")
+                && let Some((entered, paused)) = gate.lock().take()
+            {
+                entered.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        let svc = CaptureService::isolated(ctx);
+        let row = |id: &str| CaptureRequest {
+            id: id.into(),
+            method: "GET".into(),
+            url: "http://local.invalid/example".into(),
+            ..Default::default()
+        };
+        if admit {
+            svc.proxy.store.set_history_limit(1).unwrap();
+            svc.proxy.store.upsert(row("old")).unwrap();
+        } else {
+            rusqlite::Connection::open(tmp.path().join("sniff-sessions-v2.db"))
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER reject BEFORE INSERT ON sessions
+                     BEGIN SELECT RAISE(ABORT,'test rollback'); END;",
+                )
+                .unwrap();
+        }
+        let run = Session::default();
+        *svc.proxy.session.lock() = Some(run.clone());
+        let proxy = svc.proxy.clone();
+        let (returned, cancelled) = oneshot::channel();
+        run.spawn(async move {
+            let _ = returned.send(proxy.record_capture(row("new")).await);
+        });
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        svc.proxy.stop().unwrap();
+        assert!(cancelled.await.is_err());
+        assert!(run.draining());
+        resume.send(()).unwrap();
+        run.drain().await.unwrap();
+
+        let report = svc.dispatch("GetCaptureMonitor", &[]).await.unwrap();
+        assert_eq!(report["historyCount"], u64::from(admit));
+        assert_eq!(report["requestCount"], u64::from(admit));
+        assert_eq!(report["rejectedCount"], u64::from(!admit));
+        let status = svc.proxy.status();
+        assert_eq!(status.request_count, u64::from(admit));
+        assert_eq!(status.last_request.is_empty(), !admit);
+    }
 
     #[tokio::test]
     async fn monitor_separates_live_admissions_from_history_and_leaves_the_store_untouched() {
