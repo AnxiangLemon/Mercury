@@ -504,7 +504,16 @@ impl CaptureManager {
         let mgr = self.clone();
         session.spawn(async move {
             loop {
-                match listener.accept().await {
+                let accepted = if let Some(quota) = mgr.store.task_quota() {
+                    tokio::select! {
+                        biased;
+                        _ = quota.wait() => break,
+                        accepted = listener.accept() => accepted,
+                    }
+                } else {
+                    listener.accept().await
+                };
+                match accepted {
                     Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
                         let mgr_conn = mgr.clone();
@@ -623,6 +632,15 @@ impl CaptureManager {
 
     pub async fn stop_and_wait(&self) -> Result<String, String> {
         self.stop_epoch_and_wait(None).await
+    }
+
+    /// The quota is committed before the last response is written to the
+    /// client. The job's supervisor bounds this grace period for long streams.
+    pub(crate) async fn finish_task_responses(&self) {
+        let session = self.session.lock().clone();
+        if let Some(run) = session {
+            run.finish_responses().await;
+        }
     }
 
     pub(crate) async fn wait_until_stopped(&self) -> Result<(), String> {
@@ -984,7 +1002,15 @@ impl CaptureManager {
         let mut builder = hyper::server::conn::http1::Builder::new();
         builder.preserve_header_case(true);
         builder.title_case_headers(false);
-        let _ = builder.serve_connection(io, svc).with_upgrades().await;
+        let connection = builder.serve_connection(io, svc).with_upgrades();
+        tokio::pin!(connection);
+        if let Some(quota) = self.store.task_quota() {
+            tokio::select! {
+                _ = &mut connection => return,
+                _ = quota.wait() => connection.as_mut().graceful_shutdown(),
+            }
+        }
+        let _ = connection.await;
     }
 
     async fn handle_proxy_request(
@@ -1285,9 +1311,15 @@ impl CaptureManager {
 
         let mut auto = AutoServerBuilder::new(session::SessionExecutor);
         auto.http1().preserve_header_case(true);
-        let _ = auto
-            .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
-            .await;
+        let connection = auto.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc);
+        tokio::pin!(connection);
+        if let Some(quota) = self.store.task_quota() {
+            tokio::select! {
+                _ = &mut connection => return,
+                _ = quota.wait() => connection.as_mut().graceful_shutdown(),
+            }
+        }
+        let _ = connection.await;
     }
 
     #[allow(clippy::too_many_arguments)]

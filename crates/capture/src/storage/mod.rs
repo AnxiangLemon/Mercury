@@ -622,12 +622,17 @@ impl CaptureStore {
     }
 
     fn fits_budget(&self, old: i64, new: i64) -> bool {
-        let limit = if self.temporary.is_some() {
-            temporary::TASK_MAX_BYTES
-        } else {
-            MAX_CAPTURE_STORE_BYTES
-        };
-        new <= old || self.store_bytes().saturating_sub(old).saturating_add(new) <= limit
+        if new <= old {
+            return true;
+        }
+        let total = self.store_bytes().saturating_sub(old).saturating_add(new);
+        if let Some(quota) = self.task_quota() {
+            if total >= temporary::TASK_MAX_BYTES {
+                quota.notify(temporary::QuotaReason::Storage);
+            }
+            return total <= temporary::TASK_MAX_BYTES;
+        }
+        total <= MAX_CAPTURE_STORE_BYTES
     }
 
     fn store_request(
@@ -644,7 +649,7 @@ impl CaptureStore {
             }
             if let Some(task) = &self.temporary
                 && old.is_none()
-                && state.order.len() >= task.max_sessions
+                && (task.quota.full() || state.order.len() >= task.max_sessions)
             {
                 return None;
             }
@@ -787,6 +792,11 @@ impl CaptureStore {
                 }
             } else {
                 st.order.push(key.clone());
+                if let Some(task) = &self.temporary
+                    && st.order.len() >= task.max_sessions
+                {
+                    task.quota.notify(temporary::QuotaReason::Sessions);
+                }
             }
             self.store_bytes
                 .fetch_add(new_bytes - old_bytes, Ordering::Relaxed);

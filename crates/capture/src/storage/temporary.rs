@@ -6,6 +6,8 @@ use crate::settings::strip_port;
 use mercury_core::Context;
 use serde::Serialize;
 use std::cmp::Reverse;
+use std::sync::{Arc, OnceLock};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) const TASK_MAX_BYTES: i64 = 128 << 20;
 pub(crate) const TASK_MAX_SESSIONS: usize = 5_000;
@@ -14,6 +16,39 @@ const PREVIEW_BYTES: usize = 16 << 10;
 pub(crate) struct TaskLimits {
     pub host: String,
     pub max_sessions: usize,
+    pub quota: Arc<TaskQuota>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum QuotaReason {
+    Sessions,
+    Storage,
+}
+
+#[derive(Default)]
+pub(crate) struct TaskQuota {
+    reason: OnceLock<QuotaReason>,
+    reached: CancellationToken,
+}
+
+impl TaskQuota {
+    pub(super) fn notify(&self, reason: QuotaReason) {
+        if self.reason.set(reason).is_ok() {
+            self.reached.cancel();
+        }
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.reached.is_cancelled()
+    }
+
+    pub(crate) async fn wait(&self) -> QuotaReason {
+        self.reached.cancelled().await;
+        *self
+            .reason
+            .get()
+            .expect("quota reason precedes notification")
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -99,6 +134,10 @@ impl CaptureStore {
         self.temporary.is_some()
     }
 
+    pub(crate) fn task_quota(&self) -> Option<&TaskQuota> {
+        self.temporary.as_ref().map(|limits| limits.quota.as_ref())
+    }
+
     pub(crate) fn accepts_host(&self, host: &str) -> bool {
         self.temporary.as_ref().is_none_or(|task| {
             task.host.is_empty() || strip_port(host).trim_end_matches('.') == task.host
@@ -145,5 +184,76 @@ impl CaptureStore {
             request_truncated,
             response_truncated,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn fixture(dir: &tempfile::TempDir, max_sessions: usize) -> CaptureStore {
+        CaptureStore::temporary(
+            Context::new(dir.path().join("unused")),
+            TaskLimits {
+                host: String::new(),
+                max_sessions,
+                quota: Arc::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn concurrent_admission_is_capped_and_does_not_evict_an_earlier_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = fixture(&tmp, 3);
+        let count = std::thread::scope(|scope| {
+            let threads = (0..16)
+                .map(|i| {
+                    let store = &store;
+                    scope.spawn(move || {
+                        store.upsert(CaptureRequest {
+                            id: i.to_string(),
+                            ..Default::default()
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .filter_map(|h| h.join().unwrap())
+                .count()
+        });
+        assert_eq!(count, 3);
+        assert_eq!(store.session_count(), 3);
+        assert!(matches!(
+            store.task_quota().unwrap().reason.get(),
+            Some(QuotaReason::Sessions)
+        ));
+        assert!(!store.writes_history());
+        assert!(!store.persist_bodies());
+        assert!(!tmp.path().join("unused").exists());
+    }
+
+    #[test]
+    fn storage_exhaustion_signals_once_and_admits_no_later_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = fixture(&tmp, 3);
+        store
+            .store_bytes
+            .store(TASK_MAX_BYTES - 1, Ordering::Relaxed);
+        let sample = CaptureRequest {
+            id: "one".into(),
+            req_body_raw: vec![3; 1024],
+            ..Default::default()
+        };
+        assert!(store.upsert(sample.clone()).is_none());
+        assert!(matches!(
+            store.task_quota().unwrap().reason.get(),
+            Some(QuotaReason::Storage)
+        ));
+        store.store_bytes.store(0, Ordering::Relaxed);
+        assert!(store.upsert(sample).is_none());
+        assert_eq!(store.session_count(), 0);
     }
 }

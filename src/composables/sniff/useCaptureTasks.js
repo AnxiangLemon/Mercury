@@ -3,7 +3,22 @@ import * as api from '@/desktop/api'
 import { sniffDiagnosticRecord } from '@/utils/sniffTraffic'
 
 export function newCaptureTask() {
-  return { name: '', port: 8890, hostFilter: '', enableMitm: false }
+  return {
+    name: '', port: 8890, hostFilter: '', enableMitm: false,
+    durationSeconds: 300, maxSessions: 1000, cleanupSeconds: 1800,
+  }
+}
+
+export function taskCountdown(date, now) {
+  const seconds = Math.ceil((Date.parse(date) - now) / 1000)
+  if (!(seconds > 0)) return ''
+  const parts = [Math.floor(seconds / 60) % 60, seconds % 60]
+  if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600))
+  return parts.map(n => String(n).padStart(2, '0')).join(':')
+}
+
+function capturing(task, now) {
+  return task?.phase === 'running' && !(Date.parse(task.expiresAt) <= now) && !(task.count >= task.maxSessions)
 }
 
 function integer(value) {
@@ -11,7 +26,7 @@ function integer(value) {
 }
 
 function validationError(options, trusted) {
-  const { name, port, hostFilter, enableMitm } = options
+  const { name, port, hostFilter, enableMitm, durationSeconds, maxSessions, cleanupSeconds } = options
   if (!name || [...name].length > 60) return '请输入 1 至 60 个字符的任务名称。'
   if (!Number.isInteger(port) || port < 1 || port > 65535) return '监听端口须为 1 至 65535 之间的整数。'
   if (hostFilter) {
@@ -24,6 +39,9 @@ function validationError(options, trusted) {
     }
   }
   if (enableMitm && !trusted) return 'HTTPS 解密需要已受信任的根证书。'
+  if (!(durationSeconds >= 1 && durationSeconds <= 86400)) return '运行时长须为 1 至 86400 之间的整数秒。'
+  if (!(maxSessions >= 1 && maxSessions <= 5000)) return '会话上限须为 1 至 5000 之间的整数。'
+  if (!(cleanupSeconds >= 0 && cleanupSeconds <= 86400)) return '摘要保留时长须为 0 至 86400 之间的整数秒。'
   return ''
 }
 
@@ -38,12 +56,15 @@ function summary(row) {
 export function useCaptureTasks() {
   const open = ref(false), tasks = shallowRef([]), draft = ref(newCaptureTask())
   const selectedId = ref(null)
+  const opening = computed(() => open.value && selectedId.value === null)
   const selected = computed(() => tasks.value.find(task => task.id === selectedId.value))
   const active = computed(() => tasks.value.find(task => task.phase !== 'finished'))
+  const now = ref(Date.now())
+  const canPreview = computed(() => capturing(selected.value, now.value))
   const rows = shallowRef([]), cursors = shallowRef([0]), nextBefore = ref(0)
   const preview = shallowRef(null), previewBusy = ref(false), pageBusy = ref(false)
-  const action = ref(''), notice = ref(''), listError = ref('')
-  let visible = false, timer, reading, queued = false
+  const action = ref(''), notice = ref(''), listError = ref(''), cleared = ref(false)
+  let visible = false, timer, clockTimer, reading, queued = false
   let listVersion = 0, pageVersion = 0, previewVersion = 0, loadedRevision
 
   function hidePreview() {
@@ -62,9 +83,35 @@ export function useCaptureTasks() {
     nextBefore.value = 0
   }
 
+  // 停止和清理由后端负责。即使状态请求尚未返回，到期的正文和摘要也不能继续显示。
+  function tick() {
+    clearTimeout(clockTimer)
+    if (!visible) {
+      tasks.value = []
+      return
+    }
+    now.value = Date.now()
+    // 弹窗关闭后只需要当前监听器的状态，不缓存已结束任务的名称和过滤域名。
+    const retained = tasks.value.filter(task => task.phase !== 'finished'
+      || (open.value && task.cleanupSeconds !== 0 && !(Date.parse(task.cleanupAt) <= now.value)))
+    if (retained.length !== tasks.value.length) tasks.value = retained
+    if (selectedId.value && !selected.value) {
+      select('')
+      cleared.value = true
+    }
+    if (!canPreview.value) {
+      hidePreview()
+      if (selected.value?.cleanupSeconds === 0) resetPage()
+    }
+    const deadlines = retained.map(task => task.phase === 'running' ? task.expiresAt : task.cleanupAt)
+      .map(date => Date.parse(date)).filter(end => end > now.value)
+    if (deadlines.length) clockTimer = setTimeout(tick, Math.min(1000, Math.min(...deadlines) - now.value))
+  }
+
   async function loadPage(path = cursors.value) {
     const task = selected.value
     if (!open.value || !task || pageBusy.value) return
+    if (task.cleanupSeconds === 0 && !capturing(task, Date.now())) return
     if (path !== cursors.value) hidePreview()
     const token = ++pageVersion
     const before = path.at(-1)
@@ -81,7 +128,9 @@ export function useCaptureTasks() {
     } catch {
       if (token !== pageVersion) return
       resetPage()
+      loadedRevision = task.revision
       notice.value = '无法读取任务摘要，请刷新任务列表。'
+      void refresh()
     } finally {
       if (token === pageVersion) pageBusy.value = false
     }
@@ -91,20 +140,21 @@ export function useCaptureTasks() {
     resetPage()
     selectedId.value = id
     notice.value = ''
+    cleared.value = false
     if (!id) draft.value = newCaptureTask()
     else return loadPage()
   }
 
   async function showPreview(row) {
     const task = selected.value
-    if (!open.value || task?.phase !== 'running' || action.value || listError.value || !rows.value.includes(row)) return
+    if (!open.value || !capturing(task, Date.now()) || action.value || listError.value || !rows.value.includes(row)) return
     hidePreview()
     const token = previewVersion
     previewBusy.value = true
     notice.value = ''
     try {
       const result = await api.GetCaptureTaskPreview(task.id, row.id)
-      if (token !== previewVersion) return
+      if (token !== previewVersion || !capturing(selected.value, Date.now())) return
       const { request, response, requestTruncated, responseTruncated } = result
       preview.value = { seq: row.seq, request, response, requestTruncated, responseTruncated }
     } catch {
@@ -124,10 +174,11 @@ export function useCaptureTasks() {
       if (!Array.isArray(list)) throw new Error()
       const prior = selected.value
       tasks.value = list
+      tick()
       listError.value = ''
       if (!open.value) return
       const current = selected.value
-      if (selectedId.value === null || (selectedId.value && !current)) return void select(list[0]?.id || '')
+      if (selectedId.value === null) return void select(tasks.value[0]?.id || '')
       if (!current) return
       if (prior?.phase !== current.phase) return void select(current.id)
       if (loadedRevision !== current.revision) void loadPage()
@@ -160,6 +211,7 @@ export function useCaptureTasks() {
   function setOpen(value) {
     open.value = value
     select(null)
+    tick()
     if (value) return refresh()
   }
 
@@ -184,14 +236,18 @@ export function useCaptureTasks() {
       notice.value = errorText
     } finally {
       action.value = ''
+      tick()
       await refresh()
     }
   }
 
   function start(trusted) {
-    if (!open.value || active.value || action.value) return
-    const { name, port, hostFilter, enableMitm } = draft.value
-    const options = { name: name.trim(), port: integer(port), hostFilter: hostFilter.trim(), enableMitm }
+    if (!open.value || opening.value || active.value || action.value || listError.value) return
+    const { name, port, hostFilter, enableMitm, durationSeconds, maxSessions, cleanupSeconds } = draft.value
+    const options = {
+      name: name.trim(), port: integer(port), hostFilter: hostFilter.trim(), enableMitm,
+      durationSeconds: integer(durationSeconds), maxSessions: integer(maxSessions), cleanupSeconds: integer(cleanupSeconds),
+    }
     notice.value = validationError(options, trusted)
     if (notice.value) return
     return update('start', async () => {
@@ -223,6 +279,6 @@ export function useCaptureTasks() {
   return {
     open, tasks, draft, selected, active, rows, cursors, nextBefore, preview, previewBusy, pageBusy,
     action, notice, listError, setVisible, setOpen, refresh, select, loadPage, hidePreview, showPreview,
-    start, stop, remove,
+    start, stop, remove, now, canPreview, cleared, opening,
   }
 }

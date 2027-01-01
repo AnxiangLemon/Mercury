@@ -210,7 +210,7 @@ async fn job_history_body_policy_and_listener_are_independent() {
     );
     stop(&service, &job).await;
     assert!(service.proxy.is_running());
-    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    assert_port_released(port).await;
     assert!(
         service
             .dispatch("GetCaptureTaskPreview", &preview_args)
@@ -404,6 +404,195 @@ async fn simultaneous_starts_have_one_owner_and_finished_jobs_are_bounded() {
     assert!(
         service
             .dispatch("GetCaptureTaskPage", &[first["id"].clone()])
+            .await
+            .is_err()
+    );
+}
+
+async fn assert_port_released(port: u16) {
+    // A connect to a closed port may retry for seconds on Windows. Rebinding
+    // also verifies the port can be reused immediately by a subsequent job.
+    drop(
+        TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("listener released"),
+    );
+}
+
+async fn finished(service: &CaptureService, job: &Value) -> Value {
+    timeout(LIMIT, async {
+        loop {
+            if let Some(info) = list(service)
+                .await
+                .into_iter()
+                .find(|row| row["id"] == job["id"] && row["phase"] == "finished")
+            {
+                return info;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("job did not stop")
+}
+
+#[tokio::test]
+async fn idle_deadline_and_expiry_run_without_the_ui_and_never_stop_a_successor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = CaptureService::isolated(Context::new(tmp.path().into()));
+    let port = free_port().await;
+    let job = start(
+        &service,
+        json!({
+            "name":"idle", "port":port, "durationSeconds":1, "cleanupSeconds":2
+        }),
+    )
+    .await;
+    assert!(job["expiresAt"].is_string());
+    assert_eq!(job["maxSessions"], 1000);
+    // Do not poll while waiting. The listener must be closed by the backend.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    timeout(LIMIT, async {
+        while TcpListener::bind(("127.0.0.1", port)).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("deadline did not release the listener");
+    let ended = finished(&service, &job).await;
+    assert_eq!(ended["reason"], "timeout");
+    assert_eq!(ended["count"], 0);
+    assert!(ended["cleanupAt"].is_string());
+    let manual = start(
+        &service,
+        json!({
+            "name":"manual", "port":port, "durationSeconds":1, "cleanupSeconds":0
+        }),
+    )
+    .await;
+    send_http(port, "ephemeral", b"temporary").await;
+    stop(&service, &manual).await;
+    assert!(
+        list(&service)
+            .await
+            .iter()
+            .all(|row| row["id"] != manual["id"])
+    );
+    let next = start(&service, json!({"name":"next","port":port})).await;
+    assert_eq!(next["durationSeconds"], 300);
+    assert_eq!(next["cleanupSeconds"], 1800);
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    let remaining = timeout(LIMIT, async {
+        loop {
+            let rows = list(&service).await;
+            if rows.iter().all(|row| row["id"] != job["id"]) {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("summary did not expire");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], next["id"]);
+    assert!(
+        service
+            .dispatch("GetCaptureTaskPage", &[job["id"].clone()])
+            .await
+            .is_err()
+    );
+    send_http(port, "successor", b"still here").await;
+    stop(&service, &next).await;
+    assert_eq!(list(&service).await[0]["reason"], "manual");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn reaching_the_limit_finishes_both_concurrent_responses_including_the_last_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = CaptureService::isolated(Context::new(tmp.path().into()));
+    let port = free_port().await;
+    for n in 0..3 {
+        let task = start(
+            &service,
+            json!({
+                "name":format!("quota-{n}"), "port":port, "maxSessions":2
+            }),
+        )
+        .await;
+        let large = vec![b'L'; 2 * 1024 * 1024 + n];
+        tokio::join!(
+            send_http(port, "short", b"ok"),
+            send_http(port, "large", &large)
+        );
+        let info = finished(&service, &task).await;
+        assert_eq!(info["reason"], "limit");
+        assert_eq!(info["count"], 2);
+        let result = page(&service, &task, 0, 500).await;
+        let rows = result["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row["streaming"] == false && row["failed"] == false)
+        );
+        assert!(rows.iter().any(|row| row["responseSize"] == large.len()));
+        assert_port_released(port).await;
+    }
+    assert_eq!(service.proxy.store.session_count(), 0);
+}
+
+#[tokio::test]
+async fn rejects_invalid_limits_and_cleans_long_lived_streams_without_counting_updates_as_sessions()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let service = CaptureService::isolated(Context::new(tmp.path().into()));
+    let port = free_port().await;
+    for (field, invalid) in [
+        ("durationSeconds", 0),
+        ("durationSeconds", 86401),
+        ("maxSessions", 0),
+        ("maxSessions", 5001),
+        ("cleanupSeconds", -1),
+        ("cleanupSeconds", 86401),
+    ] {
+        let mut options = json!({"name":"invalid","port":port});
+        options[field] = json!(invalid);
+        assert!(
+            service
+                .dispatch("StartCaptureTask", &[options])
+                .await
+                .is_err()
+        );
+    }
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = origin.local_addr().unwrap();
+    let task = start(
+        &service,
+        json!({
+            "name":"one-stream", "port":port, "maxSessions":1, "durationSeconds":30
+        }),
+    )
+    .await;
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    client.write_all(format!("GET http://{address}/stream HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\n\r\n").as_bytes()).await.unwrap();
+    let (mut server, _) = timeout(LIMIT, origin.accept()).await.unwrap().unwrap();
+    read_header(&mut server).await;
+    server.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 400\r\n\r\ndata: a\n\ndata: b\n\n").await.unwrap();
+    assert!(read_header(&mut client).await.starts_with("HTTP/1.1 200"));
+    let mut first = [0; 18];
+    client.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"data: a\n\ndata: b\n\n");
+    let info = finished(&service, &task).await;
+    assert_eq!(info["reason"], "limit");
+    assert_eq!(info["count"], 1);
+    let rows = page(&service, &task, 0, 10).await;
+    assert_eq!(rows["items"][0]["streaming"], false);
+    assert_eq!(rows["items"][0]["responseSize"], first.len());
+    assert!(
+        service
+            .dispatch(
+                "GetCaptureTaskPreview",
+                &[task["id"].clone(), rows["items"][0]["id"].clone()]
+            )
             .await
             .is_err()
     );

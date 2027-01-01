@@ -15,7 +15,8 @@ const ui = await loadModule(['composables/sniff/useCaptureTasks.js', 'desktop/ap
   `,
 })
 
-const running = { id: 'one', phase: 'running', name: '调试', revision: 1, count: 2 }
+const defaults = { durationSeconds: 300, maxSessions: 1000, cleanupSeconds: 1800 }
+const running = { ...defaults, id: 'one', phase: 'running', name: '调试', revision: 1, count: 2 }
 const finished = { ...running, id: 'two', phase: 'finished', reason: 'manual' }
 const page = (seq, hasMore = false) => ({
   items: [{
@@ -51,7 +52,7 @@ async function setup(t, list = []) {
 
 test('opening never starts capture, validates an explicit opt-in and sends only task options', async t => {
   const state = await setup(t)
-  assert.deepEqual(state.draft.value, { name: '', port: 8890, hostFilter: '', enableMitm: false })
+  assert.deepEqual(state.draft.value, { ...defaults, name: '', port: 8890, hostFilter: '', enableMitm: false })
   const starts = t.mock.method(ui.mock, 'start')
   for (const invalid of [
     { name: ' ' }, { name: '试'.repeat(61) }, { enableMitm: true },
@@ -66,7 +67,7 @@ test('opening never starts capture, validates an explicit opt-in and sends only 
   Object.assign(state.draft.value, { name: ' 调试 ', port: '65535', hostFilter: ' 测试.local. ', enableMitm: true, extra: 123 })
   await Promise.all([state.start(true), state.start(true)])
   assert.equal(starts.mock.callCount(), 1)
-  assert.deepEqual(starts.mock.calls[0].arguments[0], { name: '调试', port: 65535, hostFilter: '测试.local.', enableMitm: true })
+  assert.deepEqual(starts.mock.calls[0].arguments[0], { ...defaults, name: '调试', port: 65535, hostFilter: '测试.local.', enableMitm: true })
   assert.equal(state.selected.value.id, 'one')
   await state.setOpen(false)
   assert.deepEqual(state.rows.value, [])
@@ -163,4 +164,139 @@ test('on status or cursor failure the panel discards temporary text and does not
   await settle()
   assert.deepEqual(state.rows.value, [])
   assert.match(state.notice.value, /无法读取/)
+})
+
+test('task limits accept whole seconds, including zero retention, and enforce both bounds', async t => {
+  const state = await setup(t)
+  const starts = t.mock.method(ui.mock, 'start')
+  for (const invalid of [
+    ...[0, 86401, 1.5, ''].map(durationSeconds => ({ durationSeconds })),
+    ...[0, 5001, '2e2', '1.5'].map(maxSessions => ({ maxSessions })),
+    ...[-1, 86401, '0.5', ' '].map(cleanupSeconds => ({ cleanupSeconds })),
+  ]) {
+    Object.assign(state.draft.value, defaults, { name: '测试' }, invalid)
+    await state.start(false)
+    assert.match(state.notice.value, /整数/)
+  }
+  assert.equal(starts.mock.callCount(), 0)
+  Object.assign(state.draft.value, { durationSeconds: '86400', maxSessions: '5000', cleanupSeconds: '0' })
+  await state.start(false)
+  assert.deepEqual(starts.mock.calls[0].arguments[0], {
+    ...ui.newCaptureTask(), name: '测试', durationSeconds: 86400, maxSessions: 5000, cleanupSeconds: 0,
+  })
+})
+
+const after = ms => new Date(Date.now() + ms).toISOString()
+function clock(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2026, 0, 1) })
+  return async ms => {
+    t.mock.timers.tick(ms)
+    await settle()
+  }
+}
+
+test('the expiry hides previews even while status is delayed and rejects late text without stopping twice', async t => {
+  const advance = clock(t)
+  const expiresAt = after(1500)
+  assert.equal(ui.taskCountdown(expiresAt, Date.now()), '00:02')
+  assert.equal(ui.taskCountdown(after(86400000), Date.now()), '24:00:00')
+  const state = await setup(t, [{ ...running, expiresAt }])
+  const delayed = Promise.withResolvers()
+  const list = t.mock.method(ui.mock, 'list', () => delayed.promise)
+  const stop = t.mock.method(ui.mock, 'stop')
+  const previews = t.mock.method(ui.mock, 'preview')
+  await state.showPreview(state.rows.value[0])
+  assert.equal(state.preview.value.response, 'output')
+  await advance(1000)
+  assert.equal(list.mock.callCount(), 1)
+  assert.equal(ui.taskCountdown(expiresAt, state.now.value), '00:01')
+  await advance(500)
+  assert.equal(state.preview.value, null)
+  assert.equal(state.canPreview.value, false)
+  await state.showPreview(state.rows.value[0])
+  assert.equal(previews.mock.callCount(), 1)
+  delayed.resolve([{ ...finished, id: 'one', reason: 'timeout', cleanupAt: after(5000) }])
+  await settle()
+  assert.equal(state.selected.value.reason, 'timeout')
+  await advance(2000)
+  assert.equal(list.mock.callCount(), 1)
+  assert.equal(stop.mock.callCount(), 0)
+})
+
+test('completed summaries expire locally without polling, invalidating a pending page but preserving other tasks', async t => {
+  const advance = clock(t)
+  const state = await setup(t, [
+    { ...finished, cleanupAt: after(900) },
+    { ...finished, id: 'other', cleanupAt: after(9000) },
+  ])
+  const delayed = Promise.withResolvers()
+  const lists = t.mock.method(ui.mock, 'list')
+  ui.mock.page = () => delayed.promise
+  const latePage = state.loadPage([0, 2])
+  await advance(900)
+  assert.equal(state.selected.value, undefined)
+  assert.deepEqual(state.tasks.value.map(task => task.id), ['other'])
+  delayed.resolve(page(99))
+  await latePage
+  assert.deepEqual(state.rows.value, [])
+  assert.equal(lists.mock.callCount(), 0)
+  await state.refresh()
+  assert.deepEqual(state.tasks.value.map(task => task.id), ['other'])
+  assert.equal(state.selected.value, undefined)
+})
+
+test('a full quota and zero retention clear the panel, including a late preview, without deleting other summaries', async t => {
+  const list = [{ ...running, cleanupSeconds: 0, maxSessions: 3 }, finished]
+  const state = await setup(t, list)
+  const pending = Promise.withResolvers()
+  ui.mock.preview = () => pending.promise
+  const read = state.showPreview(state.rows.value[0])
+  list[0] = { ...list[0], count: 3 }
+  await state.refresh()
+  assert.equal(state.canPreview.value, false)
+  assert.deepEqual(state.rows.value, [])
+  pending.resolve({ request: 'private' })
+  await read
+  assert.equal(state.preview.value, null)
+  list.shift()
+  await state.refresh()
+  assert.equal(state.selected.value, undefined)
+  assert.deepEqual(state.tasks.value, [finished])
+  await state.select('two')
+  assert.equal(state.rows.value[0].seq, 2)
+})
+
+test('a closed dialog polls only active status and reactivation reconciles server-side cleanup', async t => {
+  const advance = clock(t)
+  const list = [{ ...running, expiresAt: after(1000) }]
+  const state = await setup(t, list)
+  const lists = t.mock.method(ui.mock, 'list')
+  const pages = t.mock.method(ui.mock, 'page')
+  await state.setOpen(false)
+  list[0] = { ...finished, id: 'one', reason: 'limit', cleanupAt: after(2000) }
+  await advance(1000)
+  assert.equal(state.active.value, undefined)
+  assert.deepEqual(state.tasks.value, [])
+  assert.equal(lists.mock.callCount(), 1)
+  assert.equal(pages.mock.callCount(), 0)
+  await state.setVisible(false)
+  list.length = 0
+  await advance(9000)
+  assert.equal(lists.mock.callCount(), 1)
+  await state.setVisible(true)
+  assert.deepEqual(state.tasks.value, [])
+  assert.equal(pages.mock.callCount(), 0)
+})
+
+test('a failed read of an already removed task refreshes only the list and clears stale rows', async t => {
+  const list = [finished, { ...finished, id: 'other' }]
+  const state = await setup(t, list)
+  list.shift()
+  ui.mock.page = async () => { throw Error('private') }
+  await state.loadPage()
+  await settle()
+  assert.equal(state.selected.value, undefined)
+  assert.equal(state.cleared.value, true)
+  assert.deepEqual(state.tasks.value, list)
+  assert.deepEqual(state.rows.value, [])
 })

@@ -51,6 +51,11 @@ impl Session {
         self.cancel.is_cancelled() && !self.tasks.is_empty()
     }
 
+    pub(super) async fn finish_responses(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+
     pub async fn drain(&self) -> Result<(), String> {
         tokio::time::timeout(Duration::from_secs(5), self.tasks.wait())
             .await
