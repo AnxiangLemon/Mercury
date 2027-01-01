@@ -53,7 +53,7 @@ export function useSniffWorkspaces() {
   let updateTimer = null
   let updateRead = null
   // id -> 待核对的会话引用。空数组表示已删除或被替换，不再发起查询。
-  const updates = new Map()
+  const updates = shallowReactive(new Map())
   const members = computed(() => {
     const byId = new Map()
     for (const key of active.value?.keys || []) {
@@ -332,20 +332,37 @@ export function useSniffWorkspaces() {
     })
   })
   const expired = computed(() => updating.value ? [] : entries.value.filter(item => !item.row).map(item => item.key))
-  const filtered = computed(() => {
-    if (!active.value) return []
-    const { query, filter } = active.value
-    const text = query.trim().toLowerCase()
-    return entries.value.filter(({ key, row }) => {
+  const matches = computed(() => {
+    const filter = active.value?.filter
+    const text = active.value?.query.trim().toLowerCase()
+    return (key, row) => {
       if (filter === 'expired' && row) return false
       if (filter === 'valid' && !row) return false
       if (filter === 'error' && !row?.failed && !(row?.statusCode >= 400)) return false
       if (filter === 'streaming' && !row?.streaming) return false
       return !text || ('#' + key.seq).includes(text) || !!row &&
         [row.url, row.method, row.statusCode, row.contentType].some(field => String(field ?? '').toLowerCase().includes(text))
-    })
+    }
   })
-  const exportCount = computed(() => updating.value ? 0 : filtered.value.reduce((n, item) => n + Number(!!item.row), 0))
+  const filtered = computed(() => {
+    const include = matches.value
+    return entries.value.filter(({ key, row }) => include(key, row))
+  })
+  const validCount = computed(() => filtered.value.reduce((n, item) => n + Number(!!item.row), 0))
+  // 导出范围冻结在已确认的筛选结果。命中任一待核对项时整组选区等待，
+  // 不因范围外的长连接持续更新而锁住静态会话，也不把新到的行追加进选区。
+  const exportCount = computed(() => {
+    if (!updating.value || !validCount.value) return validCount.value
+    if (filtered.value.length <= updates.size) {
+      if (filtered.value.some(item => item.row && updates.has(item.key.id))) return 0
+    } else {
+      for (const id of updates.keys()) {
+        const row = summaries.value?.get(id)
+        if (row && matches.value(row, row) && members.value.get(id)?.some(key => sameSniffSession(key, row))) return 0
+      }
+    }
+    return validCount.value
+  })
   const exportKeys = computed(() => exportCount.value ? filtered.value.filter(item => item.row).map(item => sniffSessionKey(item.key)) : [])
   const pageRows = computed(() => {
     const start = ((active.value?.page || 1) - 1) * workspacePageSize

@@ -442,3 +442,59 @@ test('在途实时核对遇到新版本、切组、关闭、失败时不会发�
   assert.deepEqual(state.exportKeys.value, [])
   assert.equal(state.updating.value, false)
 })
+
+test('活跃会话连续变化时可导出已确认的静态筛选，切换到未核实范围则立即禁用', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = start(t, [group('动态', 1, 2)])
+  await state.open([])
+  state.active.value.query = '/private/2'
+  const reads = []
+  ui.mock.read = refs => new Promise(resolve => {
+    reads.push(refs)
+    setTimeout(() => resolve(refs.map(item => row(item.seq))), 60)
+  })
+  for (let revision = 1; revision <= 12; revision++) {
+    ui.applySniffBatch([{ ...row(1), revision }])
+    t.mock.timers.tick(50)
+    await settle()
+    assert.equal(state.updating.value, true)
+    assert.deepEqual(state.exportKeys.value, [key(2)])
+    state.active.value.query = ''
+    assert.deepEqual(state.exportKeys.value, [])
+    state.active.value.filter = 'error'
+    assert.deepEqual(state.exportKeys.value, [key(2)])
+    state.active.value.filter = 'all'
+    state.active.value.query = '/private/2'
+  }
+  assert.ok(reads.length >= 2)
+  assert.ok(reads.every(refs => refs.length === 1 && refs[0].id === 'id1'))
+  ui.applySniffBatch([{ ...row(2), revision: 13 }])
+  assert.deepEqual(state.exportKeys.value, [])
+  ui.mock['sniff-history-pruned']({ data: ['id2'] })
+  assert.deepEqual(state.exportKeys.value, [])
+  assert.deepEqual(state.expired.value, [])
+  state.close()
+  t.mock.timers.tick(1000)
+  await settle()
+  assert.deepEqual(state.exportKeys.value, [])
+})
+
+test('静态选区冻结后，迟到的命中不能扩大已交付的导出范围', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = start(t, [group('断流', 1, 2, 4)])
+  await state.open([])
+  state.active.value.filter = 'error'
+  const read = Promise.withResolvers()
+  ui.mock.read = () => read.promise
+  ui.applySniffBatch([{ ...row(1), revision: 2, streaming: false, error: 'unverified' }])
+  t.mock.timers.tick(250)
+  const frozen = state.exportKeys.value
+  assert.deepEqual(frozen, [key(2), key(4)])
+  state.active.value.query = '/private/4'
+  assert.deepEqual(state.exportKeys.value, [key(4)])
+  read.resolve([{ ...row(1), streaming: false, failed: true }])
+  await settle()
+  state.active.value.query = ''
+  assert.deepEqual(state.exportKeys.value, [key(1), key(2), key(4)])
+  assert.deepEqual(frozen, [key(2), key(4)])
+})

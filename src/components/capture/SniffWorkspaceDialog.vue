@@ -38,7 +38,7 @@
             </el-select>
             <el-button size="small" :loading="loading" @click="refresh()">刷新摘要</el-button>
             <el-button v-if="onExportRedacted" size="small" :disabled="!exportCount" @click="exportFiltered">
-              {{ updating ? '正在核对摘要…' : '导出脱敏 HAR（' + exportCount + ' 条）' }}
+              {{ updating && !exportCount ? '正在核对摘要…' : '导出脱敏 HAR（' + exportCount + ' 条）' }}
             </el-button>
           </div>
           <p v-if="loading" class="empty" role="status">正在核对会话摘要… 已读取 {{ readCount }} 条</p>
