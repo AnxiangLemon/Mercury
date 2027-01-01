@@ -25,6 +25,7 @@ struct DiagnosticRow {
     url: String,
     http_version: String,
     status_code: i32,
+    failed: bool,
     duration: i64,
     streaming: bool,
     timings: Option<CaptureTimings>,
@@ -64,6 +65,7 @@ impl DiagnosticRow {
                 _ => String::new(),
             },
             status_code: row.status_code,
+            failed: !row.error.is_empty(),
             duration: row.duration,
             streaming: row.streaming,
             timings: row.timings,
@@ -159,6 +161,7 @@ mod tests {
                 response_body: "private".into(),
                 app_name: "private".into(),
                 error: "private".into(),
+                status_code: 200,
                 duration: 42,
                 timings: Some(CaptureTimings {
                     wait: 42,
@@ -174,6 +177,8 @@ mod tests {
         assert_eq!(row["url"], "https://[::1]:8888/a");
         assert_eq!(row["contentType"], "application/json");
         assert_eq!(row["timings"]["wait"], 42);
+        assert_eq!(row["statusCode"], 200);
+        assert_eq!(row["failed"], true);
         assert!(!result.to_string().contains("private"));
         assert_eq!(store.revision(), revision);
         assert!(store.get_raw_session("one").unwrap().url.contains("?key="));

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { loadModule } from './load-module.mjs'
-import { anonymousHar } from '../src/utils/traffic.js'
+import { anonymousHar, filterRows, statistics } from '../src/utils/traffic.js'
 import { sniffDiagnosticRecord, sniffSessionKey, sameSniffSession } from '../src/utils/sniffTraffic.js'
 
 const ui = await loadModule(['composables/useSniffDiagnostics.js', 'desktop/api.js'], {
@@ -58,6 +58,20 @@ test('a pinned historical session can reappear on later pages without duplicate 
   assert.deepEqual(state.records.value.map(row=>row.seq), [1,5,4,3,2])
   assert.equal(state.hasMore.value, false)
   assert.equal(state.notice.value, '')
+})
+
+test('failed transfers keep the HTTP status and are counted once without exposing error text', () => {
+  const rows = [
+    session(1, { error:'', failed:true }),
+    session(2, { error:'', failed:false }),
+    session(3, { statusCode:503, error:'private' }),
+    session(4, { statusCode:0, error:'private' }),
+  ].map(sniffDiagnosticRecord)
+  assert.deepEqual(filterRows(rows,'','0').map(r=>r.id), ['s1','s3','s4'])
+  assert.deepEqual(filterRows(rows,'','2').map(r=>r.id), ['s1','s2'])
+  assert.equal(rows[0].status, 200)
+  assert.equal(statistics(rows).errors, 3)
+  assert.doesNotMatch(JSON.stringify(rows), /private/)
 })
 
 test('replaced IDs and invalid cursors do not locate the wrong session or discard a good page', async t => {

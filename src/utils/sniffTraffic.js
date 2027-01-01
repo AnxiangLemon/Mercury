@@ -34,6 +34,7 @@ export function sniffDiagnosticRecord(row) {
   return {
     ...sniffTrafficRecord(row),
     seq: size(row.seq), timestamp: row.timestamp, streaming: !!row.streaming,
+    failed: row.failed === true || !!row.error,
     requestBytes: size(row.requestSize), responseBytes: size(row.responseSize),
   }
 }

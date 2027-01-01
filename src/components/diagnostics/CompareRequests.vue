@@ -6,6 +6,7 @@
         <div v-for="(row,index) in pair" :key="row.id">
           <small>{{ index?'对照':'基准' }}{{ capture && row.seq ? ' #' + row.seq : '' }} · {{ row.at ? new Date(row.at).toLocaleString('zh-CN',{hour12:false}) : '时间未知' }}</small>
           <b>{{ row.method }} · {{ row.status || '无状态码' }} {{ row.protocol }}</b>
+          <small v-if="capture && row.failed" class="danger">传输异常</small>
           <small v-if="capture && row.streaming">流式会话 · 读取时的快照</small>
           <span>{{ row.url || '无有效 URL' }}</span>
         </div>
@@ -37,7 +38,7 @@ import { computed, ref, watch } from 'vue'
 import { compareMetrics } from '@/utils/traffic'
 import { quantity } from '@/utils/diagnostics'
 const props=defineProps({
-  rows:{type: /** @type {import('vue').PropType<Array<ReturnType<typeof import('@/utils/traffic').record> & {seq?:number,streaming?:boolean}>>} */ (Array), required:true},
+  rows:{type: /** @type {import('vue').PropType<Array<ReturnType<typeof import('@/utils/traffic').record> & {seq?:number,streaming?:boolean,failed?:boolean}>>} */ (Array), required:true},
   archive:Boolean,
   capture:Boolean,
   totalBytes:Boolean,

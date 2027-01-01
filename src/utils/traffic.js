@@ -37,7 +37,8 @@ export function filterRows(rows, query, status, method = '', host = '') {
   return rows.filter(r => {
     if (method && r.method !== method) return false
     if (host && r.host !== host) return false
-    if (status !== 'all' && Math.floor(r.status / 100) !== Number(status)) return false
+    // A transport can fail after a valid HTTP status has already arrived.
+    if (status !== 'all' && !(status === '0' && r.failed) && Math.floor(r.status / 100) !== Number(status)) return false
     if (!words.length) return true
     const text = [r.method, r.url, r.status, r.protocol, r.contentType].join(' ').toLowerCase()
     return words.every(word => text.includes(word))
@@ -77,7 +78,7 @@ export function statistics(rows) {
   return {
     mean: times.length ? Math.round(total*10/times.length)/10 : null,
     p95: times.length ? times[Math.ceil(times.length*.95)-1] : null,
-    errors: rows.filter(r=>!r.status || r.status >= 400).length,
+    errors: rows.filter(r=>r.failed || !r.status || r.status >= 400).length,
     sites: new Set(rows.map(r=>r.host).filter(Boolean)).size,
   }
 }

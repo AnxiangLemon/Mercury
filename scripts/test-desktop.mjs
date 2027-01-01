@@ -195,7 +195,7 @@ async function checkSniffHistory() {
   const stream = {
     id:'offline-sse',seq:3,timestamp,method:'GET',host:'events.example.invalid',path:'/stream',
     url:'https://events.example.invalid/stream',scheme:'https',protocol:'SSE',httpVersion:'HTTP2',
-    statusCode:200,duration:127,requestSize:0,responseSize:sseBody.length,totalSize:sseBody.length,
+    statusCode:200,duration:127,error:'synthetic-interruption',requestSize:0,responseSize:sseBody.length,totalSize:sseBody.length,
     contentType:'text/event-stream',responseHeaders:{'Content-Type':'text/event-stream'},
     timings:{blocked:1,reused:true,send:0,wait:4,receive:122,firstBody:7,upstreamVersion:'HTTP/2'},
     respBodyB64:sseBody.toString('base64'),
@@ -219,7 +219,8 @@ async function checkSniffHistory() {
   assert.equal(snapshotPage.nextBefore,3)
   assert.deepEqual(snapshotPage.items.map(r=>r.id),[http.id,stream.id])
   assert.equal(snapshotPage.items[0].timings.firstBody,40)
-  assert.doesNotMatch(JSON.stringify(snapshotPage),/private-marker|sseStats|ruleTrace|headers|wsMessages|BodyB64|gzip/)
+  assert.equal(snapshotPage.items[1].failed,true)
+  assert.doesNotMatch(JSON.stringify(snapshotPage),/private-marker|sseStats|ruleTrace|headers|wsMessages|BodyB64|gzip|synthetic-interruption/)
   assert.ok(first.revision > before.revision)
   const gap = await invoke('GetCaptureChanges',before.revision,1)
   assert.ok(gap.reset)
@@ -374,6 +375,9 @@ async function checkSniffHistory() {
   assert.equal(JSON.parse(preview).log.entries[0].response.content.size,3)
   await page.locator('.el-dialog:visible').getByRole('button',{name:'关闭',exact:true}).click()
   await page.locator('.summary-preview').waitFor({state:'hidden'})
+  await diagnostics.locator('.traffic-meta').getByText('1 条异常',{exact:true}).waitFor()
+  await diagnostics.locator('.line').filter({hasText:stream.host}).click()
+  await diagnostics.locator('.detail').getByText('200 · 传输异常',{exact:true}).waitFor()
   await diagnostics.locator('.line').filter({hasText:socket.host}).click()
   await diagnostics.getByRole('button',{name:'在 Sniff 中查看',exact:true}).click()
   await view.locator('.sniff-side-host').filter({hasText:socket.host}).waitFor()

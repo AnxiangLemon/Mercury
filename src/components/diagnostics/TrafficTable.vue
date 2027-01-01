@@ -65,7 +65,7 @@
             <input v-model="selected" type="checkbox" :value="row.id" :aria-label="'选择第 '+((page-1)*pageSize + Number(idx)+1)+' 条'" @click.stop />
             <span>{{ formatClock(row.at) }}</span>
             <b class="truncate">{{ row.method }}</b>
-            <span :class="color(row)">{{ row.status || '失败' }}</span>
+            <span :class="color(row)" :title="row.failed ? '传输异常' : undefined">{{ row.status || '失败' }}</span>
             <button type="button" class="truncate address-button" :title="row.url" @click="chosen=row.id">{{ row.host || '—' }}<span class="subtle">{{ row.path }}</span></button>
             <span class="duration" :style="{'--amount':100*(row.ms||0)/longest+'%'}">{{ formatDuration(row.ms) }}</span>
           </div>
@@ -77,7 +77,7 @@
         <p class="address">{{ current.url || '无有效 URL' }}</p>
         <dl>
           <dt>请求方法</dt><dd>{{ current.method }}</dd>
-          <dt>状态码</dt><dd :class="color(current)">{{ current.status || '失败' }}</dd>
+          <dt>状态码</dt><dd :class="color(current)">{{ current.status || '失败' }}{{ current.failed && current.status ? ' · 传输异常' : '' }}</dd>
           <dt>请求时间</dt><dd>{{ current.at ? new Date(current.at).toLocaleString('zh-CN',{hour12:false}) : '—' }}</dd>
           <dt>耗时</dt><dd>{{ current.ms == null ? '—' : current.ms + ' ms' }}</dd>
           <template v-if="current.protocol"><dt>协议</dt><dd>{{ current.protocol }}</dd></template>
@@ -119,7 +119,7 @@ import { size } from '@/utils/diagnostics'
 import { saveReport } from '@/composables/useDiagnostics'
 import { toastSuccess, toastError } from '@/utils/notification'
 const props=defineProps({
-  items:{type: /** @type {import('vue').PropType<Array<ReturnType<typeof import('@/utils/traffic').record> & {seq?:number,streaming?:boolean}>>} */ (Array), required:true},
+  items:{type: /** @type {import('vue').PropType<Array<ReturnType<typeof import('@/utils/traffic').record> & {seq?:number,streaming?:boolean,failed?:boolean}>>} */ (Array), required:true},
   archive:Boolean, fileName:String, fileFormat:String, capture:Boolean, busy:Boolean, more:Boolean, notice:String,
 })
 defineEmits(['open','close','sample','refresh','client','sniff','earlier'])
@@ -162,7 +162,7 @@ const phases=computed(()=>Object.entries(phaseLabels).flatMap(([key,name])=>{
   if (!Number.isFinite(v) || v<0) return []
   return [{ name:key==='blocked' && props.archive ? '排队':name, ms:Math.round(v*100)/100, share:Math.min(100,100*v/(current.value.ms || 1)) }]
 }))
-const color=r=>!r.status || r.status>=400 ? 'danger' : r.status>=300 ? 'warning' : 'ok'
+const color=r=>r.failed || !r.status || r.status>=400 ? 'danger' : r.status>=300 ? 'warning' : 'ok'
 function reset(){
   previewOpen.value=false;compareOpen.value=false;preview.value=''
   query.value='';status.value='all';method.value='';host.value='';sort.value=0
