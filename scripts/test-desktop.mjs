@@ -249,6 +249,42 @@ async function checkSniffWorkspace(http) {
   await workspace.waitFor({state:'hidden'})
 }
 
+async function checkRedactedHarScopes(host) {
+  const open = async () => {
+    await page.locator('button.toolbar-icon-btn[title="导出"]:visible').click()
+    await page.getByText('导出脱敏 HAR 摘要…',{exact:true}).click()
+  }
+  await open()
+  const dialog = page.locator('.sniff-har-dialog')
+  const scope = dialog.locator('.har-range')
+  await scope.filter({hasText:'包括其他域名和未加载的历史'}).waitFor()
+  await dialog.getByText('当前筛选（已加载）',{exact:true}).click()
+  await scope.filter({hasText:'已加载的 3 条匹配会话'}).waitFor()
+  await dialog.getByText('指定会话',{exact:true}).click()
+  await scope.filter({hasText:'已选择 1 条'}).waitFor()
+  await dialog.locator('.har-picker').click()
+  const option = page.locator('.el-select-dropdown:visible').getByText('#2',{exact:true})
+  await option.click()
+  await scope.filter({hasText:'已选择 2 条'}).waitFor()
+  await dialog.getByText('导出脱敏 HAR 摘要',{exact:true}).click()
+  await option.waitFor({state:'hidden'})
+  assert.doesNotMatch(await dialog.innerText(),/private-marker|body\.example|socket\.example|offline-http/)
+  await dialog.getByRole('button',{name:'取消',exact:true}).click()
+  await dialog.waitFor({state:'hidden'})
+
+  const search = page.locator('.http-search-input input')
+  await search.fill(host)
+  await page.waitForFunction(() => document.querySelectorAll('.sniff-proxy .url-cell-text').length === 1)
+  await open()
+  await dialog.getByText('当前筛选（已加载）',{exact:true}).click()
+  await scope.filter({hasText:'已加载的 1 条匹配会话'}).waitFor()
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({state:'hidden'})
+  assert.equal(await search.inputValue(),host)
+  await search.fill('')
+  await page.waitForFunction(() => document.querySelectorAll('.sniff-proxy .url-cell-text').length === 3)
+}
+
 async function checkSniffHistory() {
   const timestamp = '2026-01-01T00:00:00Z'
   const timings = {blocked:2,dns:1,connect:2,ssl:1,send:4,wait:27,receive:15}
@@ -406,6 +442,7 @@ async function checkSniffHistory() {
   assert.equal((await invoke('GetCaptureStatus')).running,false)
   await view.locator('.url-cell-text').filter({hasText:http.host}).first().click()
   await checkSniffWorkspace(http)
+  await checkRedactedHarScopes(http.host)
   assert.deepEqual(await invoke('GetCapturePage',0,20,''),first)
   console.log('Sniff temporary tasks, workspaces, selected HAR and performance monitor OK')
   const tab = name => view.getByRole('tab',{name,exact:true})
