@@ -52,10 +52,10 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
     })
   }
 
-  // 读取失败后重试、滚动淘汰旧帧时，只处理目标帧刚出现或刚消失的情况。
+  // 重试才读到原命中时补定位。稳定帧号仍有效的手动选区由消息列表维护。
   watch(() => target.value?.side === 'messages' && !pending.value ? proxy.wsMessages.value : null, (frames, old) => {
     const hit = target.value
-    if (!frames || !old || selectedId.value !== hit.id) return
+    if (!frames || !old || selectedId.value !== hit.id || proxy.selectedWsFrame.value) return
     if ((frameIndex(frames, hit) < 0) !== (frameIndex(old, hit) < 0)) selectFrame(hit, frames)
   })
 
@@ -84,6 +84,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
       }
       // 在加载详情前确定子页，避免定位正文时顺带读取整份原始报文。
       setHttpPane(hit)
+      proxy.autoSelectWsTail.value = side !== 'messages'
       const opened = await proxy.onRowClick(row, { key: sniffSessionKey(row), current })
       if (!current()) return
       if (opened === false) {
@@ -158,6 +159,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
 
   function dismissSearch() {
     generation++
+    proxy.autoSelectWsTail.value = true
     target.value = null
     previous = null
     pending.value = false

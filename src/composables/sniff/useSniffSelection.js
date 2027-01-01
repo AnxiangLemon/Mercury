@@ -29,6 +29,8 @@ export function useSniffSelection({
   const wsDetailRefreshInFlight = new Set();
   let wsDetailRefreshPendingId = null;
   const wsReadFailed = ref(false);
+  // 搜索定位时原帧可能已被淘汰，继续追加也不能替用户选中另一帧。
+  const autoSelectWsTail = ref(true);
   let wsRetries = 0;
   let dissectDetailRefreshTimer = null;
   /** 仅请求帧时自动重跑过的会话，避免死循环 */
@@ -152,7 +154,7 @@ export function useSniffSelection({
         : -1;
       if (stableIdx >= 0) {
         selectedWsIndex.value = stableIdx;
-      } else if (msgs.length) {
+      } else if (msgs.length && autoSelectWsTail.value) {
         selectedWsIndex.value = msgs.length - 1;
         wsViewMode.value = msgs[msgs.length - 1]?.binary ? 'hex' : 'text';
       } else selectedWsIndex.value = -1;
@@ -403,6 +405,6 @@ export function useSniffSelection({
 
   return {
     applySessionBatch, scheduleDissectDetailRefresh, onRowClick, closeDetail, onGlobalKeydown,
-    wsReadFailed, retryWsDetail,
+    wsReadFailed, retryWsDetail, autoSelectWsTail,
   };
 }

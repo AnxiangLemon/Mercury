@@ -185,6 +185,44 @@ test('WS 根据稳定帧号定位，滚动淘汰后不误选其他帧，兼容�
   assert.equal(p.searchPosition.value.range.start, 2)
 })
 
+for (const manual of [false, true]) {
+  test(manual ? 'WS 目标淘汰时保留手选帧和查看模式' : 'WS 目标淘汰后连续增量不跳到无关尾帧，退出定位后恢复普通行为', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const socket = row('a', 11, 'WebSocket')
+    const p = await setup(t, [socket])
+    let indexes = [87, 92, 95]
+    mock.ws = (_id, after) => ({
+      firstIndex: indexes[0], lastIndex: indexes.at(-1),
+      frames: indexes.filter(index => index > (after ?? -1)).map(index => ({ index, text: '定位', contentHex: 'abc0' })),
+    })
+    async function update(next) {
+      indexes = next
+      p.applySessionBatch([{ ...socket, wsRevision: indexes.at(-1) }])
+      t.mock.timers.tick(210)
+      await settle()
+      assert.deepEqual(p.wsMessages.value.map(frame => frame.index), indexes)
+    }
+    const result = hit('a', 'ws', '', '定位')
+    await p.openSearchMatch({ ...result, match: { ...result.match, index: 87 } })
+    assert.equal(p.selectedWsFrame.value?.index, 87)
+    if (manual) {
+      p.selectWsFrame(2)
+      p.wsViewMode.value = 'hex'
+    }
+    for (const next of [[92, 95, 97], [95, 97, 98]]) {
+      await update(next)
+      assert.equal(p.selectedWsFrame.value?.index, manual ? 95 : undefined)
+      assert.equal(p.selectedWsIndex.value, manual ? next.indexOf(95) : -1)
+      if (manual) assert.equal(p.wsViewMode.value, 'hex')
+      assert.equal(p.searchPosition.value.range, undefined)
+      assert.match(p.searchPosition.value.message, /淘汰/)
+    }
+    p.dismissSearch()
+    await update([97, 98, 99])
+    assert.equal(p.selectedWsFrame.value?.index, 99)
+  })
+}
+
 test('快速选择后忽略过期详情，应对搜索结果已不存在，返回后在途查询不能覆盖当前列表', async t => {
   const p = await setup(t, [row('a'), row('b', 2)])
   const late = Promise.withResolvers()
