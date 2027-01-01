@@ -71,6 +71,48 @@ test('SSE 阅读暂停不追读，恢复从旧偏移补齐，代理仍运行时�
   assert.equal(view.sseEvents.value[2].partial, true)
 })
 
+test('SSE 首读在途时收到终态，旧快照尾部要与后续分块合并后再派发', async t => {
+  let release
+  const first = new Promise(resolve => { release = resolve })
+  const offsets = []
+  const view = setup(t, { id: 'x', streaming: true, responseSize: 8 }, (_id, _part, _index, offset) => {
+    offsets.push(offset)
+    return offset ? chunk('u\n\n', 11, { eventCount: 1, timeline: [51] }) : first
+  })
+  view.selected.value = { ...view.selected.value, streaming: false, responseSize: 11 }
+  await flush()
+  release(chunk('data: yo', 8, { eventCount: 0, timeline: [] }))
+  await flush()
+  assert.deepEqual(offsets, [0, 8])
+  assert.equal(view.sseEvents.value.length, 1)
+  const [row] = view.sseEvents.value
+  assert.equal(row.number, 1)
+  assert.equal(row.data, 'you')
+  assert.equal(row.at, 51)
+  assert.equal(row.partial, false)
+})
+
+test('SSE 在途暂停保留读取位置，继续时重读并保留真正未完成的尾部', async t => {
+  let release
+  const first = new Promise(resolve => { release = resolve })
+  const offsets = []
+  const view = setup(t, { id: 'paused', streaming: true, responseSize: 8 }, (_id, _part, _index, offset) => {
+    offsets.push(offset)
+    return offsets.length === 1 ? first : chunk('data: you\n\ndata: z', 18, { eventCount: 1, timeline: [31] })
+  })
+  view.ssePaused.value = true
+  view.selected.value = { ...view.selected.value, streaming: false, responseSize: 18 }
+  await flush()
+  release(chunk('data: yo', 8, { eventCount: 0, timeline: [] }))
+  await flush()
+  assert.equal(view.sseEvents.value.length, 0)
+  assert.deepEqual(offsets, [0])
+  view.ssePaused.value = false
+  await flush()
+  assert.deepEqual(offsets, [0, 0])
+  assert.deepEqual(view.sseEvents.value.map(row => [row.data, row.partial]), [['you', false], ['z', true]])
+})
+
 test('迟到的分块不会污染新选择，旧记录只从预览恢复内容，不补造时间', async t => {
   let resolve
   const first = new Promise(done => { resolve = done })

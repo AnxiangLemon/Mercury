@@ -45,15 +45,17 @@ export function useSseEvents({ selected, visible, running, read }) {
           current.previewOnly = !chunk.total;
         }
         const stats = chunk.sseStats || selected.value.sseStats;
+        // 读取在途时若又收到了更新，旧快照的 EOF 不能结束当前事件。
+        const caughtUp = chunk.eof && !current.pending;
         if (!stats?.encoded || current.decoded) {
-          appendSseEvents(current, current.previewOnly ? current.preview : chunk.data, chunk.eof && !current.streaming);
+          appendSseEvents(current, current.previewOnly ? current.preview : chunk.data, caughtUp && !current.streaming);
           current.offset = chunk.byteOffset;
           if (!chunk.eof) current.pending = true;
         }
         sseStats.value = stats;
         sseCount.value = stats && !stats.encoded ? stats.eventCount : current.count;
         sseDiscarded.value = current.discarded;
-        sseEvents.value = sseTimelineRows(current, chunk.eof ? stats : null);
+        sseEvents.value = sseTimelineRows(current, caughtUp ? stats : null);
       }
     } catch (err) {
       if (stream === current) sseError.value = err?.message || String(err);
