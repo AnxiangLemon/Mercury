@@ -1627,7 +1627,7 @@ impl CaptureManager {
             }
         };
 
-        let timing = upstream_resp
+        let mut timing = upstream_resp
             .extensions_mut()
             .remove::<upstream::ExchangeTiming>();
         let mut resp_status = upstream_resp.status().as_u16();
@@ -1713,7 +1713,13 @@ impl CaptureManager {
         if download_budget.is_none() {
             self.emit_warn("并发正文暂存已满，仅转发响应并记录大小");
         }
-        let prepared = body::prepare(body, editing, is_sse || download_budget.is_none()).await;
+        let prepared =
+            body::prepare_observed(body, editing, is_sse || download_budget.is_none(), || {
+                if let Some(t) = timing.as_mut() {
+                    t.observe_body();
+                }
+            })
+            .await;
         // Keep time spent decoding previews or waiting for storage out of HAR.
         let duration = started.elapsed().as_millis() as i64;
         let request = capture_upload(&req_headers);
@@ -1817,6 +1823,7 @@ impl CaptureManager {
             peer_addr.to_string(),
             app_name,
         );
+        cap.timings = timing.map(|t| t.phases(started, duration));
         let mut response = if let Some(stream) = stream {
             cap.streaming = true;
             Response::new(self.stream_response(
@@ -1827,7 +1834,6 @@ impl CaptureManager {
                 (upload_budget, download_budget),
             ))
         } else {
-            cap.timings = timing.map(|t| t.phases(started, duration));
             self.record_capture(cap).await;
             Response::new(full_body(wire))
         };
@@ -1875,7 +1881,7 @@ impl CaptureManager {
         mut body: ProxyBody,
         cap: CaptureRequest,
         started: Instant,
-        timing: Option<upstream::ExchangeTiming>,
+        mut timing: Option<upstream::ExchangeTiming>,
         budgets: (Option<body::Reservation>, Option<body::Reservation>),
     ) -> ProxyBody {
         // A small bounded queue propagates downstream backpressure. Stop polling the
@@ -1928,10 +1934,15 @@ impl CaptureManager {
                         break;
                     }
                 };
-                if let Some(chunk) = frame.data_ref()
-                    && sample.push(chunk)
-                {
-                    mgr.emit_warn("并发正文暂存额度不足，仅保留响应前缀");
+                if let Some(chunk) = frame.data_ref() {
+                    if !chunk.is_empty()
+                        && let Some(t) = timing.as_mut()
+                    {
+                        t.observe_body();
+                    }
+                    if sample.push(chunk) {
+                        mgr.emit_warn("并发正文暂存额度不足，仅保留响应前缀");
+                    }
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => { error = "捕获已停止".into(); break; },

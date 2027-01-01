@@ -69,6 +69,7 @@ export function useSniffSelection({
   const pickDefaultSideTab = (row, frames) => {
     if (row?.protocol === 'WebSocket') return 'messages';
     if (row?.protocol === 'SSE') return 'sse';
+    if (sideTab.value === 'timing') return 'timing';
     // 用户正在看响应页：切换列表时继续看响应（而不是回到请求）。
     if (sideTab.value === 'res') return 'res';
     // 当前/偏好在解析页，且下一条也有解析结果 → 继续留在解析
@@ -317,7 +318,7 @@ export function useSniffSelection({
             console.error('retry http dissect for inbound', e);
           }
         }
-        sideTab.value = pickDefaultSideTab(detail, dFrames);
+        if (sideTab.value !== 'timing') sideTab.value = pickDefaultSideTab(detail, dFrames);
         if (resTab.value !== 'raw' && resTab.value !== 'body') {
           resTab.value = showResRawTab.value ? 'raw' : 'body';
         }

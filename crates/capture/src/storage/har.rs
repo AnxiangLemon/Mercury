@@ -145,11 +145,31 @@ fn har_timings(req: &CaptureRequest) -> Value {
     if let Some(t) = req.timings
         && !req.streaming
     {
-        let phases = [t.blocked, t.connect.unwrap_or(0), t.send, t.wait, t.receive];
+        let phases = [
+            t.blocked,
+            t.dns.unwrap_or(0),
+            t.connect.unwrap_or(0),
+            t.send,
+            t.wait,
+            t.receive,
+        ];
         if phases.iter().all(|&n| n >= 0)
             && phases.into_iter().try_fold(0i64, i64::checked_add) == Some(req.duration)
         {
-            return json!(t);
+            // Export only standard HAR fields. SSL is nested in connect,
+            // while firstBody is a timestamp and must not enter the sum.
+            let mut fields =
+                json!({"blocked": t.blocked, "send": t.send, "wait": t.wait, "receive": t.receive});
+            if let Some(dns) = t.dns {
+                fields["dns"] = dns.into();
+            }
+            if let Some(connect) = t.connect {
+                fields["connect"] = connect.into();
+                if let Some(ssl) = t.ssl.filter(|n| (0..=connect).contains(n)) {
+                    fields["ssl"] = ssl.into();
+                }
+            }
+            return fields;
         }
     }
     // HAR readers expect all three mandatory fields. Keep the elapsed time
@@ -281,6 +301,36 @@ fn status_text(code: i32) -> &'static str {
 mod tests {
     use super::*;
     use crate::types::CaptureTimings;
+
+    #[test]
+    fn dns_is_separate_and_only_standard_nested_ssl_is_exported() {
+        let mut req = CaptureRequest {
+            duration: 51,
+            timings: Some(CaptureTimings {
+                blocked: 2,
+                dns: Some(1),
+                connect: Some(9),
+                tcp: Some(1),
+                proxy: Some(3),
+                ssl: Some(4),
+                reused: Some(false),
+                first_body: Some(42),
+                send: 4,
+                wait: 20,
+                receive: 15,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            har_timings(&req),
+            json!({"blocked":2, "dns":1, "connect":9, "ssl":4, "send":4, "wait":20, "receive":15})
+        );
+        req.timings.as_mut().unwrap().ssl = Some(10);
+        assert!(har_timings(&req).get("ssl").is_none());
+        req.timings.as_mut().unwrap().dns = Some(-1);
+        assert_eq!(har_timings(&req)["_mercuryUnattributed"], 51);
+    }
 
     #[test]
     fn missing_invalid_and_live_timings_never_turn_total_duration_into_wait() {

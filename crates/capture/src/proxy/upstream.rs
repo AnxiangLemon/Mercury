@@ -1,6 +1,6 @@
 use super::{session, trust};
 use crate::settings::ActiveSettings;
-use crate::types::CaptureTimings;
+use crate::types::{CaptureTimings, UpstreamVersion};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
@@ -65,17 +65,32 @@ impl Body for TimedUpload {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct DialTiming {
+    resolved: Option<Instant>,
+    tcp: Option<Instant>,
+    proxy: Option<Instant>,
+    tls: Option<Instant>,
+}
+
 /// Monotonic observations on the successful attempt, local to this response.
 /// These extensions are never sent to the peer.
 #[derive(Clone, Copy)]
 pub(super) struct ExchangeTiming {
     connecting: Option<Instant>,
+    dial: DialTiming,
+    version: Option<UpstreamVersion>,
     ready: Instant,
     sent: Instant,
     headers: Instant,
+    first_body: Option<Instant>,
 }
 
 impl ExchangeTiming {
+    pub(super) fn observe_body(&mut self) {
+        self.first_body.get_or_insert_with(Instant::now);
+    }
+
     pub(super) fn phases(self, start: Instant, duration: i64) -> CaptureTimings {
         // Round offsets once, then subtract so the durations add up exactly.
         let offset = |t: Instant| t.saturating_duration_since(start).as_millis() as i64;
@@ -83,9 +98,28 @@ impl ExchangeTiming {
         let headers = offset(self.headers);
         let sent = offset(self.sent).clamp(ready, headers);
         let blocked = self.connecting.map(offset).unwrap_or(ready);
+        let mut boundary = blocked;
+        let mut stage = |end: Option<Instant>| {
+            end.map(|end| {
+                let previous = boundary;
+                boundary = offset(end);
+                boundary - previous
+            })
+        };
+        let dns = stage(self.dial.resolved);
+        let tcp = stage(self.dial.tcp);
+        let proxy = stage(self.dial.proxy);
+        let ssl = stage(self.dial.tls);
         CaptureTimings {
             blocked,
-            connect: self.connecting.map(|_| ready - blocked),
+            dns,
+            connect: self.connecting.map(|_| ready - blocked - dns.unwrap_or(0)),
+            tcp,
+            proxy,
+            ssl,
+            reused: Some(self.connecting.is_none()),
+            upstream_version: self.version,
+            first_body: self.first_body.map(offset),
             send: sent - ready,
             wait: headers - sent,
             receive: duration - headers,
@@ -499,7 +533,7 @@ impl UpstreamPool {
         upstream: Option<&Url>,
     ) -> Result<(UpstreamStream, String), String> {
         let profiles = self.profiles();
-        dial_with_tls(host, port, upstream, &profiles).await
+        dial_with_tls(host, port, upstream, &profiles, &mut DialTiming::default()).await
     }
 
     fn key(&self, scheme: &str, host: &str, port: u16, proxy: Option<&Url>) -> Arc<PoolKey> {
@@ -544,7 +578,13 @@ impl UpstreamPool {
         }
         let conn = tokio::time::timeout(
             ALPN_PROBE_TIMEOUT,
-            self.connect(&key, upstream_proxy, true, false),
+            self.connect(
+                &key,
+                upstream_proxy,
+                true,
+                false,
+                &mut DialTiming::default(),
+            ),
         )
         .await
         .map_err(|_| "探测上游 TLS ALPN 超时".to_owned())??;
@@ -563,11 +603,16 @@ impl UpstreamPool {
         proxy: Option<&Url>,
         offer_h2: bool,
         upgrade: bool,
+        dial: &mut DialTiming,
     ) -> Result<Connection, String> {
         let profiles = self.profiles();
-        let (tcp, server_ip) = dial_with_tls(&key.host, key.port, proxy, &profiles).await?;
+        let (tcp, server_ip) = dial_with_tls(&key.host, key.port, proxy, &profiles, dial).await?;
+        if proxy.is_some() {
+            dial.proxy = Some(Instant::now());
+        }
         let stream = if key.scheme == "https" {
             let tls = connect_tls(&profiles, &key.host, offer_h2, tcp).await?;
+            dial.tls = Some(Instant::now());
             if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
                 let (sender, conn) = http2::handshake(session::SessionExecutor, TokioIo::new(tls))
                     .await
@@ -733,10 +778,14 @@ impl UpstreamPool {
         };
         loop {
             let reused = cached.is_some();
+            let mut dial = DialTiming::default();
             let connecting = (!reused).then(Instant::now);
             let mut conn = match cached.take() {
                 Some(conn) => conn,
-                None => self.connect(&key, proxy, offer_h2, upgrade).await?,
+                None => {
+                    self.connect(&key, proxy, offer_h2, upgrade, &mut dial)
+                        .await?
+                }
             };
             key.prepare(&mut req, matches!(conn, Connection::H2(_)))?;
             let ready = Instant::now();
@@ -751,11 +800,20 @@ impl UpstreamPool {
                         .as_ref()
                         .and_then(|s| *s.lock())
                         .unwrap_or(ready);
+                    let version = match resp.version() {
+                        http::Version::HTTP_10 => Some(UpstreamVersion::Http10),
+                        http::Version::HTTP_11 => Some(UpstreamVersion::Http11),
+                        http::Version::HTTP_2 => Some(UpstreamVersion::Http2),
+                        _ => None,
+                    };
                     resp.extensions_mut().insert(ExchangeTiming {
                         connecting,
+                        dial,
+                        version,
                         ready,
                         sent,
                         headers,
+                        first_body: None,
                     });
                     let server_ip = match conn {
                         Connection::H1(h1) if !upgrade => {
@@ -821,7 +879,28 @@ pub async fn dial_tcp(
     target_port: u16,
     upstream: Option<&Url>,
 ) -> Result<(UpstreamStream, String), String> {
-    dial_with_tls(target_host, target_port, upstream, &TlsProfiles::default()).await
+    dial_with_tls(
+        target_host,
+        target_port,
+        upstream,
+        &TlsProfiles::default(),
+        &mut DialTiming::default(),
+    )
+    .await
+}
+
+/// Use Tokio's resolver and the original address order, under the same single
+/// timeout as TcpStream::connect(host). Numeric addresses skip name resolution.
+async fn connect_endpoint(addr: &str, dial: &mut DialTiming) -> std::io::Result<TcpStream> {
+    let stream = if let Ok(socket) = addr.parse::<std::net::SocketAddr>() {
+        TcpStream::connect(socket).await?
+    } else {
+        let addresses: Vec<_> = tokio::net::lookup_host(addr).await?.collect();
+        dial.resolved = Some(Instant::now());
+        TcpStream::connect(addresses.as_slice()).await?
+    };
+    dial.tcp = Some(Instant::now());
+    Ok(stream)
 }
 
 async fn dial_with_tls(
@@ -829,11 +908,12 @@ async fn dial_with_tls(
     target_port: u16,
     upstream: Option<&Url>,
     tls: &TlsProfiles,
+    dial: &mut DialTiming,
 ) -> Result<(UpstreamStream, String), String> {
     let target_host = bare_host(target_host);
     let Some(proxy) = upstream else {
         let addr = format_host_port(target_host, target_port);
-        let stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&addr))
+        let stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, connect_endpoint(&addr, dial))
             .await
             .map_err(|_| format!("连接 {addr} 超时"))?
             .map_err(|e| format!("连接 {addr} 失败: {e}"))?;
@@ -846,10 +926,12 @@ async fn dial_with_tls(
     };
     tokio::time::timeout(TCP_CONNECT_TIMEOUT + TLS_HANDSHAKE_TIMEOUT, async {
         match proxy.scheme() {
-            "socks5" | "socks5h" => dial_via_socks5(proxy, target_host, target_port)
+            "socks5" | "socks5h" => dial_via_socks5(proxy, target_host, target_port, dial)
                 .await
                 .map(|(s, ip)| (Either::Left(s), ip)),
-            "http" | "https" => dial_via_http_connect(proxy, target_host, target_port, tls).await,
+            "http" | "https" => {
+                dial_via_http_connect(proxy, target_host, target_port, tls, dial).await
+            }
             other => Err(format!("不支持的上游代理协议: {other}")),
         }
     })
@@ -862,6 +944,7 @@ async fn dial_via_http_connect(
     target_host: &str,
     target_port: u16,
     tls: &TlsProfiles,
+    dial: &mut DialTiming,
 ) -> Result<(UpstreamStream, String), String> {
     let proxy_host = proxy_url
         .host_str()
@@ -869,7 +952,7 @@ async fn dial_via_http_connect(
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
     let proxy_addr = format_host_port(proxy_host, proxy_port);
 
-    let stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&proxy_addr))
+    let stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, connect_endpoint(&proxy_addr, dial))
         .await
         .map_err(|_| format!("连接上游代理 {proxy_addr} 超时"))?
         .map_err(|e| format!("连接上游代理 {proxy_addr} 失败: {e}"))?;
@@ -934,6 +1017,7 @@ async fn dial_via_socks5(
     proxy_url: &Url,
     target_host: &str,
     target_port: u16,
+    dial: &mut DialTiming,
 ) -> Result<(TcpStream, String), String> {
     let proxy_host = proxy_url
         .host_str()
@@ -941,7 +1025,7 @@ async fn dial_via_socks5(
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(1080);
     let proxy_addr = format_host_port(proxy_host, proxy_port);
 
-    let mut stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(&proxy_addr))
+    let mut stream = tokio::time::timeout(TCP_CONNECT_TIMEOUT, connect_endpoint(&proxy_addr, dial))
         .await
         .map_err(|_| format!("连接 SOCKS5 代理 {proxy_addr} 超时"))?
         .map_err(|e| format!("连接 SOCKS5 代理 {proxy_addr} 失败: {e}"))?;
@@ -1086,6 +1170,66 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::timeout;
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn phase_offsets_split_dns_and_partition_connection_without_rounding_drift() {
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        let exchange = ExchangeTiming {
+            connecting: Some(at(1_540)),
+            dial: DialTiming {
+                resolved: Some(at(2_200)),
+                tcp: Some(at(2_800)),
+                proxy: Some(at(6_400)),
+                tls: Some(at(9_100)),
+            },
+            version: Some(UpstreamVersion::Http2),
+            ready: at(10_100),
+            sent: at(12_400),
+            headers: at(24_060),
+            first_body: Some(at(29_200)),
+        };
+        let phases = exchange.phases(start, 34);
+        assert_eq!(
+            serde_json::to_value(phases).unwrap(),
+            serde_json::json!({
+                "blocked":1, "dns":1, "connect":8, "tcp":0, "proxy":4, "ssl":3,
+                "send":2, "wait":12, "receive":10, "reused":false,
+                "upstreamVersion":"HTTP/2", "firstBody":29
+            })
+        );
+        let reused = ExchangeTiming {
+            connecting: None,
+            dial: DialTiming::default(),
+            first_body: None,
+            ..exchange
+        }
+        .phases(start, 24);
+        assert_eq!(reused.reused, Some(true));
+        assert_eq!(reused.blocked, 10);
+        assert_eq!(reused.connect, None);
+        assert_eq!(reused.first_body, None);
+    }
+
+    #[tokio::test]
+    async fn local_resolution_is_only_recorded_for_hostnames() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        for (endpoint, resolved) in [
+            (address.to_string(), false),
+            (format!("localhost:{}", address.port()), true),
+        ] {
+            let mut dial = DialTiming::default();
+            let socket = timeout(TCP_CONNECT_TIMEOUT, connect_endpoint(&endpoint, &mut dial))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(socket.peer_addr().unwrap(), address);
+            assert_eq!(dial.resolved.is_some(), resolved);
+            assert!(dial.tcp.is_some());
+            assert!(dial.resolved <= dial.tcp);
+        }
+    }
 
     fn test_server() -> (TlsAcceptor, CertificateDer<'static>) {
         test_server_with_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()])

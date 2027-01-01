@@ -91,6 +91,14 @@
                 @click="sideTab = 'res'"
               >响应</button>
               <button
+                type="button"
+                role="tab"
+                class="sniff-side-tab"
+                :class="{ active: sideTab === 'timing' }"
+                :aria-selected="sideTab === 'timing'"
+                @click="sideTab = 'timing'"
+              >耗时</button>
+              <button
                 v-if="isWsSession"
                 type="button"
                 role="tab"
@@ -143,8 +151,9 @@
                   sideTab === 'messages',
               }"
             >
+              <SniffWaterfall v-if="sideTab === 'timing'" :session="selected" :loading="detailLoading" />
               <HttpDissectSidePanel
-                v-if="sideTab === 'dissect'"
+                v-else-if="sideTab === 'dissect'"
                 :frames="dissectFrames"
                 :dissector-id="selected?.dissectorId || ''"
               />
@@ -410,6 +419,7 @@ import { useCaptureProxy } from '@/composables/useCaptureProxy';
 import HistoryControls from '../HistoryControls.vue';
 import DetailRows from './DetailRows.vue';
 import HttpDissectSidePanel from './HttpDissectSidePanel.vue';
+import SniffWaterfall from './SniffWaterfall.vue';
 import HttpBodyReader from './HttpBodyReader.vue';
 import ContextMenu from '../ContextMenu.vue';
 import EmptyState from '@/components/ui/EmptyState.vue'

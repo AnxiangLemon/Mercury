@@ -454,6 +454,23 @@ async fn har_separates_waiting_for_headers_from_receiving_a_stream() {
         .await
         .unwrap();
     f.service.proxy.stop_and_wait().await.unwrap();
+    let sessions = f.service.proxy.get_captures();
+    assert_eq!(sessions.len(), 2);
+    for summary in sessions {
+        let row = f.service.proxy.get_detail(&summary.id).unwrap();
+        let t = row.timings.unwrap();
+        assert_eq!(t.dns, None, "literal loopback address");
+        assert_eq!(t.reused, Some(row.path == "/slow-body"));
+        assert_eq!(t.tcp.is_some(), row.path == "/slow-headers");
+        assert_eq!(
+            serde_json::to_value(t.upstream_version).unwrap(),
+            "HTTP/1.1"
+        );
+        assert!((row.duration - t.receive..=row.duration).contains(&t.first_body.unwrap()));
+        if row.path == "/slow-body" {
+            assert!(row.duration - t.first_body.unwrap() >= 65);
+        }
+    }
     for redacted in [false, true] {
         let path = f._dir.path().join("phases.har");
         assert_eq!(f.service.proxy.export_har(&path, redacted).unwrap(), 2);
@@ -461,7 +478,7 @@ async fn har_separates_waiting_for_headers_from_receiving_a_stream() {
         let entries = doc["log"]["entries"].as_array().unwrap();
         for entry in entries {
             let parts = &entry["timings"];
-            let total: i64 = ["blocked", "connect", "send", "wait", "receive"]
+            let total: i64 = ["blocked", "dns", "connect", "send", "wait", "receive"]
                 .iter()
                 .filter_map(|key| parts[*key].as_i64())
                 .filter(|v| *v >= 0)

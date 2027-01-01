@@ -400,9 +400,10 @@
 .sniff-side-tabs {
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: stretch;
   gap: 2px;
-  height: 35px;
+  min-height: 35px;
   padding: 0 8px;
   border-bottom: 1px solid var(--border-color);
   background: color-mix(in srgb, var(--input-bg) 45%, var(--bg-color));
@@ -418,6 +419,7 @@
 
 .sniff-side-tab {
   position: relative;
+  min-height: 34px;
   display: inline-flex;
   align-items: center;
   gap: 5px;

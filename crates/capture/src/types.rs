@@ -113,13 +113,40 @@ pub struct DissectPatch {
     pub frames: Option<Vec<DissectFrameView>>,
 }
 
-/// Disjoint proxy-observed phases in milliseconds. A missing timing record
-/// means the phases were not observed (e.g. an older snapshot or a tunnel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpstreamVersion {
+    #[serde(rename = "HTTP/1.0")]
+    Http10,
+    #[serde(rename = "HTTP/1.1")]
+    Http11,
+    #[serde(rename = "HTTP/2")]
+    Http2,
+}
+
+/// Proxy observations in milliseconds. Top-level HAR phases are disjoint.
+/// TCP, upstream proxy negotiation and TLS are parts of connect, not extra
+/// elapsed time. Absent observations differ from a measured zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CaptureTimings {
     pub blocked: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_version: Option<UpstreamVersion>,
+    /// Offset from request start to the first non-empty upstream body frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_body: Option<i64>,
     pub send: i64,
     pub wait: i64,
     pub receive: i64,

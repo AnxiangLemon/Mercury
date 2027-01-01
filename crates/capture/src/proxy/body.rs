@@ -223,9 +223,18 @@ impl CapturedBody {
 }
 
 pub(super) async fn prepare(
+    body: ProxyBody,
+    editing: bool,
+    immediate: bool,
+) -> std::io::Result<Prepared> {
+    prepare_observed(body, editing, immediate, || {}).await
+}
+
+pub(super) async fn prepare_observed(
     mut body: ProxyBody,
     editing: bool,
     immediate: bool,
+    first_data: impl FnOnce(),
 ) -> std::io::Result<Prepared> {
     if body.is_end_stream() {
         return Ok(Prepared::Complete(Vec::new()));
@@ -235,8 +244,14 @@ pub(super) async fn prepare(
     }
     let limit = buffer_limit(editing);
     let mut bytes = Vec::new();
+    let mut first_data = Some(first_data);
     while let Some(frame) = body.frame().await {
         let frame = frame?;
+        if frame.data_ref().is_some_and(|data| !data.is_empty())
+            && let Some(mark) = first_data.take()
+        {
+            mark();
+        }
         if let Some(chunk) = frame.data_ref()
             && chunk.len() <= limit - bytes.len()
         {

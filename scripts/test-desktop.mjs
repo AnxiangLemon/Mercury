@@ -157,12 +157,13 @@ async function close() {
 // proxy, redirect driver or live adapter to exercise Sniff in the WebView.
 async function checkSniffHistory() {
   const timestamp = '2026-01-01T00:00:00Z'
-  const timings = {blocked:2,connect:3,send:4,wait:27,receive:15}
+  const timings = {blocked:2,dns:1,connect:2,ssl:1,send:4,wait:27,receive:15}
   const wireSize = 4 * 1024 * 1024 + 11
   const http = {
     id:'offline-http',seq:1,timestamp,method:'POST',host:'body.example.invalid',path:'/preview',
     url:'https://body.example.invalid/preview',scheme:'https',protocol:'HTTPS',httpVersion:'HTTP1',
-    statusCode:200,duration:51,timings,contentType:'text/plain',requestSize:1200,responseSize:3,totalSize:1203,
+    statusCode:200,duration:51,contentType:'text/plain',requestSize:1200,responseSize:3,totalSize:1203,
+    timings:{...timings,tcp:1,reused:false,upstreamVersion:'HTTP/2',firstBody:40},
     headers:{'Content-Encoding':'gzip'},requestBodyDecoded:true,requestBodyTruncated:true,
     reqBodyB64:Buffer.alloc(525000, 120).toString('base64'),
     responseHeaders:{'Content-Encoding':'gzip'},responseBodyDecodeFailed:true,respBodyB64:'YWJj',
@@ -230,6 +231,13 @@ async function checkSniffHistory() {
   const view = page.locator('.sniff-proxy')
   await view.locator('.url-cell-text').filter({hasText:http.host}).first().click()
   const tab = name => view.getByRole('tab',{name,exact:true})
+  await tab('耗时').click()
+  const timing = view.locator('.sniff-waterfall')
+  await timing.getByText('上游协议 HTTP/2',{exact:true}).waitFor()
+  await timing.getByText('新建连接',{exact:true}).waitFor()
+  assert.equal(await timing.locator('[data-phase="connect"]').count(),0)
+  assert.match(await timing.locator('[data-phase="ssl"]').innerText(),/1 ms/)
+  assert.match(await timing.locator('.timing-markers').innerText(),/36 ms[\s\S]+40 ms/)
   await tab('请求').click()
   await tab('请求体').click()
   await view.getByRole('button',{name:'加载已保留部分',exact:true}).click()
@@ -238,6 +246,8 @@ async function checkSniffHistory() {
   await tab('响应体').click()
   await view.getByText('响应体解压失败，当前显示原始字节。',{exact:true}).waitFor()
   await view.locator('.url-cell-text').filter({hasText:socket.host}).first().click()
+  await tab('耗时').click()
+  await timing.getByText('本次会话没有完整的阶段耗时记录。',{exact:true}).waitFor()
   await view.getByRole('tab',{name:/^消息/}).click()
   await view.locator('.ws-msg-row.active .ws-id').filter({hasText:'#134'}).waitFor()
   assert.equal(await view.locator('.ws-msg-row').count(),130)
