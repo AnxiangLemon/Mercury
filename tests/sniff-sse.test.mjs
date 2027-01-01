@@ -14,12 +14,12 @@ const {
 const flush = async () => { await nextTick(); await Promise.resolve() }
 const chunk = (data, total, sseStats) => ({ data, total, byteOffset: total, eof: true, sseStats })
 
-function setup(t, row, read) {
+function setup(t, row, read, visible = ref(true)) {
   const scope = effectScope()
   t.after(() => scope.stop())
   const selected = ref(row)
   const view = scope.run(() => useSseEvents({
-    selected, visible: ref(true), running: ref(true), read,
+    selected, visible, running: ref(true), read,
   }))
   return { selected, ...view }
 }
@@ -111,6 +111,31 @@ test('SSE 在途暂停保留读取位置，继续时重读并保留真正未完�
   await flush()
   assert.deepEqual(offsets, [0, 0])
   assert.deepEqual(view.sseEvents.value.map(row => [row.data, row.partial]), [['you', false], ['z', true]])
+})
+
+test('详情加载前暂停只作用于当前 SSE，切换同一会话的标签保留暂停，选新会话恢复读取', async t => {
+  const visible = ref(false)
+  const reads = []
+  const view = setup(t, { id: 'A', streaming: true }, async id => {
+    reads.push(id)
+    return chunk('data: B\n\n', 9, { eventCount: 1, timeline: [5] })
+  }, visible)
+  view.ssePaused.value = true
+  await flush()
+  visible.value = true
+  await flush()
+  visible.value = false
+  await flush()
+  visible.value = true
+  await flush()
+  assert.equal(view.ssePaused.value, true)
+  assert.deepEqual(reads, [])
+
+  view.selected.value = { id: 'B', streaming: false, responseSize: 9 }
+  await flush()
+  assert.equal(view.ssePaused.value, false)
+  assert.deepEqual(reads, ['B'])
+  assert.deepEqual(view.sseEvents.value.map(row => row.data), ['B'])
 })
 
 test('迟到的分块不会污染新选择，旧记录只从预览恢复内容，不补造时间', async t => {

@@ -65,6 +65,8 @@ export function useSseEvents({ selected, visible, running, read }) {
     }
   }
 
+  // 详情尚未加载时也可以暂停。暂停状态属于会话，与读取器是否已创建无关。
+  watch(() => selected.value?.id, releaseSse, { flush: 'sync' });
   watch([
     () => selected.value?.id, visible, running, ssePaused,
     () => selected.value?.streaming,
@@ -75,7 +77,6 @@ export function useSseEvents({ selected, visible, running, read }) {
     () => selected.value?.responseBody,
   ], () => {
     const row = selected.value;
-    if (stream && stream.id !== row?.id) releaseSse();
     if (!visible.value || !row?.id || ssePaused.value) return;
     const size = Number(row.responseSize || 0);
     const preview = String(row.responseBody || '');
