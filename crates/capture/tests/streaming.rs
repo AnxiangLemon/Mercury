@@ -654,6 +654,11 @@ async fn sse_measures_received_events_across_progress_and_completion() {
             bytes.extend_from_slice(&chunk);
         }
         assert_eq!(bytes, format!("{first}{end}").as_bytes());
+        // Content-Length lets the client finish as soon as the last frame is
+        // forwarded. Wait for this session's final write within the test timeout.
+        while f.service.proxy.get_summary(&id).unwrap().streaming {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let tail = f
             .service
             .proxy
@@ -663,6 +668,8 @@ async fn sse_measures_received_events_across_progress_and_completion() {
         assert_eq!(tail.data, end);
         let detail = f.service.proxy.get_detail(&id).unwrap();
         assert!(!detail.streaming);
+        assert!(detail.error.is_empty() && !detail.response_body_truncated);
+        assert_eq!(detail.response_size, bytes.len());
         assert_eq!(tail.sse_stats, detail.sse_stats);
         let stats = detail.sse_stats.unwrap();
         let timing = detail.timings.unwrap();
