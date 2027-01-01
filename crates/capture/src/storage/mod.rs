@@ -1215,10 +1215,14 @@ impl CaptureStore {
                 let next_off = offset_u64 + chunk.len() as u64;
                 let data = if chunk.is_empty() {
                     String::new()
-                } else if binary || std::str::from_utf8(&chunk).is_err() {
-                    latin1_preview(&chunk)
-                } else {
+                } else if !binary
+                    && (std::str::from_utf8(&chunk).is_ok() || is_resp && finished_sse_text(req))
+                {
+                    // An interrupted event stream can end inside a code point.
+                    // Replace only the damaged text, keeping offsets in raw bytes.
                     String::from_utf8_lossy(&chunk).into_owned()
+                } else {
+                    latin1_preview(&chunk)
                 };
                 Ok(CapturePartChunk {
                     sse_stats: if is_resp { req.sse_stats.clone() } else { None },
@@ -2155,6 +2159,19 @@ fn http_proto_label(http_version: &str) -> &'static str {
     }
 }
 
+fn finished_sse_text(req: &CaptureRequest) -> bool {
+    if req.streaming || req.protocol != "SSE" || req.response_body_decode_failed {
+        return false;
+    }
+    // Older sessions may only have the original Content-Encoding header.
+    req.response_body_decoded
+        || (!req.sse_stats.as_deref().is_some_and(|s| s.encoded)
+            && !req.response_headers.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("content-encoding")
+                    && !value.trim().eq_ignore_ascii_case("identity")
+            }))
+}
+
 fn live_sse_text(req: &CaptureRequest) -> Option<&[u8]> {
     (req.streaming
         && req.resp_body_file.is_none()
@@ -2792,6 +2809,76 @@ mod tests {
             body
         );
         assert_eq!(store.store_bytes(), MAX_CAPTURE_STORE_BYTES);
+    }
+
+    #[test]
+    fn finished_sse_keeps_valid_utf8_before_an_incomplete_character_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(dir.path().into());
+        let mut bytes = "data: 你好\n\ndata: ".as_bytes().to_vec();
+        bytes.push(0xe4);
+        let store = CaptureStore::open(ctx.clone());
+        let mut row = request("sse", bytes.len());
+        row.protocol = "SSE".into();
+        row.response_body_truncated = true;
+        row.resp_body_raw = bytes.clone();
+        row.response_body = encode_body_preview(&bytes);
+        row.response_body_binary = is_binary_body(&bytes);
+        row.sse_stats = Some(Box::default());
+        store.upsert(row).unwrap();
+        drop(store);
+
+        let store = CaptureStore::open(ctx);
+        let text = store
+            .get_part_chunk("sse", "resp-body", 0, 0, 1024)
+            .unwrap();
+        assert_eq!(text.data, "data: 你好\n\ndata: \u{fffd}");
+        assert!(
+            text.eof && text.byte_offset == bytes.len() as i64 && text.total == text.byte_offset
+        );
+        assert_eq!(
+            store.read_body_bytes("sse", true, 0, 1024).unwrap().0,
+            bytes
+        );
+        assert_eq!(
+            store
+                .get_part_chunk("sse", "resp-hex", 0, 0, 1024)
+                .unwrap()
+                .data,
+            hex::encode(&bytes)
+        );
+    }
+
+    #[test]
+    fn lossy_utf8_only_applies_to_finished_plain_or_decoded_sse_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let bytes = b"data: \xe4\xbd\xa0\xe4";
+        for (id, protocol, encoding, decoded, failed, use_utf8) in [
+            ("http", "HTTP", "", false, false, false),
+            ("legacy", "SSE", "Identity", false, false, true),
+            ("encoded", "SSE", "gzip", false, false, false),
+            ("failed", "SSE", "gzip", false, true, false),
+            ("decoded", "SSE", "gzip", true, false, true),
+        ] {
+            let mut row = request(id, bytes.len());
+            row.protocol = protocol.into();
+            row.resp_body_raw = bytes.to_vec();
+            row.response_body_decoded = decoded;
+            row.response_body_decode_failed = failed;
+            if !encoding.is_empty() {
+                row.response_headers
+                    .insert("Content-Encoding".into(), encoding.into());
+            }
+            store.upsert(row).unwrap();
+            let part = store.get_part_chunk(id, "resp-body", 0, 0, 1024).unwrap();
+            let expected = if use_utf8 {
+                "data: 你\u{fffd}".into()
+            } else {
+                latin1_preview(bytes)
+            };
+            assert_eq!(part.data, expected, "{id}");
+        }
     }
 
     #[test]
