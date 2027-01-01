@@ -35,6 +35,11 @@
           <el-button size="small" @click="guide=false;openClient()">打开 Client</el-button>
         </section>
         <section>
+          <h3>分析已有的 Sniff 会话</h3>
+          <p>查看最近 500 条抓包摘要，点“加载更早”扩大范围。筛选和导出只覆盖已加载的记录。点“在 Sniff 中查看”可回到原会话。</p>
+          <el-button size="small" @click="guide=false;selectSource('sniff')">分析抓包摘要</el-button>
+        </section>
+        <section>
           <h3>自己维护的桌面程序或手机应用</h3>
           <p>在测试版的请求完成回调里，记录时间、请求方法、匿名路径、状态码和耗时。可用 Mercury v3 JSON 批量导入，勾选两条记录后点击“对比两条”。</p>
           <el-button size="small" @click="guide=false;example('json')">查看应用日志示例</el-button>
@@ -45,7 +50,7 @@
           <el-button size="small" @click="guide=false;source='usage'">查看网卡用量</el-button>
           <el-button size="small" @click="guide=false;example('pcap')">查看 PCAP 示例</el-button>
         </section>
-        <p>Diagnostics 只读取 Client 记录、本机接口计数和你选定的文件。浏览器导出的 HAR 可能仍含业务数据，分享前请检查脱敏摘要。</p>
+        <p>Sniff 摘要省略了参数、请求头和正文，仍显示站点和路径。浏览器导出的 HAR 可能含业务数据，分享前请检查整份文件。</p>
       </div>
     </el-dialog>
   </section>

@@ -40,8 +40,8 @@ npm run desktop
 | 想做的事 | 入口 |
 | --- | --- |
 | 调试 HTTP、SSE、WebSocket 或 gRPC，管理环境与请求集合 | [Client](docs/screenshots/client.png) |
-| 比较请求耗时、查看连接事件、网卡用量、离线 HAR 和 PCAP 统计 | [Diagnostics](docs/抓包与诊断清单.md) |
-| 在授权测试环境中查看代理会话或网卡报文 | Sniff，部分模式依赖系统权限或[可选驱动](drv/README.md) |
+| 分析 Sniff 抓包摘要、比较请求耗时、查看连接事件、网卡用量、离线 HAR 和 PCAP 统计 | [Diagnostics](docs/抓包与诊断清单.md) |
+| 在授权测试环境中查看会话耗时、规则命中、SSE 事件、网卡报文，定位搜索结果或对比会话 | Sniff，部分模式依赖系统权限或[可选驱动](drv/README.md) |
 | 处理文本、字节、压缩格式、摘要、时间戳、正则和二维码 | Codec |
 | 解析消息字段，导入 `.proto` 或描述符，编辑并重新编码 | Protobuf |
 | 检查十六进制选区、组合分析步骤、保存基准 | Data |
