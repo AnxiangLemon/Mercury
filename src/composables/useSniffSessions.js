@@ -1,5 +1,6 @@
 import { ref, shallowRef, triggerRef } from 'vue';
 import { toastError } from '@/utils/notification';
+import { sameSniffSession, sniffSessionKey } from '@/utils/sniffTraffic';
 import * as GoApp from '@/desktop/api';
 
 /** 已加载会话跨工作台保留。摘要整行替换，增量只通知一次，不深层代理。 */
@@ -96,17 +97,36 @@ function flushPendingOps() {
   for (const op of ops) op();
 }
 
-// 只记录已加载的序号范围。跨域返回时重读最新摘要，不保留一份可能已经过期的列表。
+// 跳转单独补入的旧会话不属于连续翻页范围，否则一次校准就可能加载全部历史。
 export function loadedSniffRange() {
-  const minSeq = nextBefore
-    ? sniffSessions.value.reduce((n, row) => row.seq > 0 ? Math.min(n, row.seq) : n, nextBefore)
-    : 0;
-  return { minSeq, all: !historyHasMore.value };
+  const extra = nextBefore
+    ? sniffSessions.value.filter(row => row.seq > 0 && row.seq < nextBefore)
+      .map(sniffSessionKey).sort((a, b) => b.seq - a.seq)
+    : [];
+  return { minSeq: nextBefore, all: !historyHasMore.value, extra };
+}
+
+// 按序号合并相邻目标，每组最多读一页。只接收原会话，不把已清理或被替换的记录带回来。
+async function readExtraSessions(rows, extra, host, current) {
+  for (let i = 0; i < extra.length;) {
+    const first = extra[i++];
+    const before = Number(first.seq) + 1;
+    const wanted = new Map([[first.id, first]]);
+    while (i < extra.length && before - extra[i].seq <= pageSize) {
+      wanted.set(extra[i].id, extra[i]);
+      i++;
+    }
+    const page = await GoApp.GetCapturePage(before, before - extra[i - 1].seq, host);
+    if (!current()) return;
+    for (const item of page.items) {
+      if (!rows.has(item.id) && sameSniffSession(wanted.get(item.id), item)) rows.set(item.id, item);
+    }
+  }
 }
 
 // 以序号游标分页，未提交的事件在快照提交后重放。翻页不应覆盖更新过的行。
 export async function loadSniffSessionsFromBackend({
-  earlier = false, all = false, host = historyHost.value, preserveRange = false, reconcile = false, minSeq = 0,
+  earlier = false, all = false, host = historyHost.value, preserveRange = false, reconcile = false, minSeq = 0, extra = [],
   current = /** @type {() => boolean} */ (() => true),
 } = {}) {
   if (!current() || (earlier && (!historyHasMore.value || historyLoading.value))) return;
@@ -119,7 +139,8 @@ export async function loadSniffSessionsFromBackend({
   const settling = (preserveRange || reconcile) && !earlier && sameHost;
   if (settling) flushPendingOps();
   // 尾批可能带来新会话。保留旧分页边界，不能只按行数回读而挤掉最早的会话。
-  const floor = settling ? loadedSniffRange().minSeq : earlier ? 0 : minSeq;
+  const range = settling ? loadedSniffRange() : { minSeq, extra };
+  const floor = earlier ? 0 : range.minSeq;
   const rows = new Map();
   let cursor = earlier ? nextBefore : 0;
   let revision = null;
@@ -143,6 +164,10 @@ export async function loadSniffSessionsFromBackend({
         break;
       }
       if (!cursor || (!settling && !all && !floor && rows.size >= requested) || (floor && cursor === floor)) break;
+    }
+    if (floor && range.extra.length) {
+      await readExtraSessions(rows, range.extra, selectedHost, () => seq === loadSeq && current());
+      if (seq !== loadSeq || !current()) return;
     }
     if (earlier) {
       for (const row of sniffSessions.value) rows.set(row.id, row);

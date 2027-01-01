@@ -439,6 +439,65 @@ async function pagedSearch(t, total) {
   return { p, paging }
 }
 
+test('5 万条历史单独定位最早会话，停机校准和跨域返回都只读取首页与目标', async t => {
+  const { p, paging } = await pagedSearch(t, 50_000)
+  p.activeFilter.value = 'all'
+  p.searchText.value = ''
+  mock.summary = id => row(id, 1)
+  await p.revealSession('local1', undefined, 'a.test')
+  assert.equal(ui.sniffSessions.value.length, 501)
+  const read = mock.page
+  const requests = []
+  mock.page = (before, size, host) => {
+    if (host) requests.push([before, size])
+    return read(before, size, host)
+  }
+  await ui.loadSniffSessionsFromBackend({ preserveRange: true, reconcile: true })
+  assert.equal(ui.sniffSessions.value.length, 501)
+  assert.deepEqual(requests, [[0, 500], [2, 1]])
+  await p.openSearchMatch(hit('other', 'url', '', 'https'))
+  requests.length = 0
+  assert.ok(await p.returnToSearch())
+  assert.deepEqual(requests, [[0, 500], [2, 1]])
+  assert.equal(ui.sniffSessions.value.length, 501)
+  assert.equal(ui.sniffSessions.value[0].seq, 1)
+  assert.equal(ui.sniffSessions.value[1].seq, 49_501)
+  await ui.loadSniffSessionsFromBackend({ earlier: true })
+  assert.equal(ui.sniffSessions.value.length, 1001)
+  assert.equal(ui.sniffSessions.value[1].seq, 49_001)
+  assert.equal(paging.reads, 6)
+})
+
+test('散落的定位行分组校准，只接收仍存在的原会话，迟到的页不覆盖清空操作', async t => {
+  const { p } = await pagedSearch(t, 5000)
+  const timestamp = '2026-07-01T10:00:00Z'
+  mock.summary = id => ({ ...row(id, Number(id.slice(5))), timestamp })
+  for (const seq of [3, 7, 9, 510, 515]) await p.revealSession('local' + seq, undefined, 'a.test')
+  const page = mock.page
+  const reads = []
+  mock.page = (before, size, host) => {
+    reads.push([before, size])
+    const result = page(before, size, host)
+    if (!before) return result
+    result.items = result.items.filter(r => r.seq !== 3).map(r => ({
+      ...r, timestamp: r.seq === 7 ? '2026-07-01T11:00:00Z' : timestamp, duration: 100,
+    }))
+    return result
+  }
+  await ui.loadSniffSessionsFromBackend({ preserveRange: true, reconcile: true })
+  assert.deepEqual(reads, [[0, 500], [516, 6], [10, 7]])
+  assert.deepEqual(ui.sniffSessions.value.slice(0, 4).map(r => r.seq), [9, 510, 515, 4501])
+  assert.equal(ui.loadedSniffSession('local9').duration, 100)
+  const delayed = Promise.withResolvers()
+  mock.page = (before, size, host) => before ? delayed.promise : page(before, size, host)
+  const pending = ui.loadSniffSessionsFromBackend({ preserveRange: true })
+  await settle()
+  ui.clearSniffSessions()
+  delayed.resolve(page(516, 6, 'a.test'))
+  assert.equal(await pending, undefined)
+  assert.equal(ui.sniffSessions.value.length, 0)
+})
+
 test('跨域返回保留原分页下界，新增一条时显示 501 条，继续加载更早不跳行', async t => {
   const { p, paging } = await pagedSearch(t, 999)
   assert.equal(ui.sniffSessions.value[0].seq, 500)
