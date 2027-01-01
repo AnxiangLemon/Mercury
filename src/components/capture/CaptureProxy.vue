@@ -921,20 +921,17 @@ async function openSession(id, key = null) {
   const current = () => token === navigationToken && generation === pageGeneration && props.active;
   await viewReady;
   if (!current()) return;
-  if (key) {
-    const latest = await GetCaptureSummary(id).catch(() => null);
-    if (!current()) return;
-    if (!sameSniffSession(key, latest)) {
-      toastWarning('原会话已被清理或替换，请刷新抓包摘要');
-      return;
-    }
+  const latest = key ? await GetCaptureSummary(id).catch(() => null) : null;
+  if (!current()) return;
+  if (key && !sameSniffSession(key, latest)) {
+    toastWarning('原会话已被清理或替换，请刷新抓包摘要');
+    return;
   }
   dismissSearch();
-  boundActiveFilter.value = 'all';
-  boundSearchText.value = '';
+  proxy.prepareSessionFilters(latest);
   await nextTick();
   if (!current()) return;
-  const row = await revealSession(id, current);
+  const row = await revealSession(id, current, latest?.host);
   if (!current()) return;
   if (key && !sameSniffSession(key, row)) {
     toastWarning('此会话暂时无法定位，请刷新抓包摘要');

@@ -1,9 +1,10 @@
 import { ref, watch, unref, shallowRef, shallowReactive, nextTick, onScopeDispose } from 'vue';
 import {
   sniffSessions, ensureSniffSessionVisible, loadedSniffSession, loadedSniffPosition, historyPageRevision, historyDelta,
-  sessionMarks, markRevision,
+  sessionMarks, markRevision, applySniffBatch, historyLoading,
 } from '@/composables/useSniffSessions';
 import { matchSession, sessionProtocol } from '@/utils/sniff';
+import { sameSniffSession } from '@/utils/sniffTraffic';
 
 const hasError = row => Boolean(row.error || Number(row.statusCode) >= 400);
 function sameGroups(a, b) {
@@ -187,11 +188,23 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
   });
   recomputeDisplaySessions();
 
+  /** 诊断跳回时，筛选和定位要使用同一版摘要。只校准已加载行，不推进全局增量游标。 */
+  function prepareSessionFilters(latest) {
+    let row = latest;
+    const cached = latest && loadedSniffSession(latest.id);
+    if (sameSniffSession(latest, cached)) {
+      if (!historyLoading.value && latest.revision > (cached.revision || 0)) applySniffBatch([latest]);
+      row = loadedSniffSession(latest.id);
+    }
+    if (!row || !matchSession(row, unref(activeFilter), '')) activeFilter.value = 'all';
+    if (!row || !matchSession(row, 'all', unref(searchText))) searchText.value = '';
+  }
+
   /** 滚动到指定会话；暂停或防抖期间也立即刷新列表 */
-  const revealSession = async (id, current = () => true) => {
+  const revealSession = async (id, current = () => true, targetHost = '') => {
     if (!current()) return;
     followTail.value = false;
-    await ensureSniffSessionVisible(id, current);
+    await ensureSniffSessionVisible(id, current, targetHost);
     if (!current()) return;
     effectiveSearch.value = String(unref(searchText) || '');
     recomputeDisplaySessions();
@@ -242,7 +255,7 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
   });
 
   return {
-    revealSession, containsVisible,
+    prepareSessionFilters, revealSession, containsVisible,
     sessions, followTail, paused, sessionMarks, markRevision, displaySessions, filterCounts,
     togglePause, toggleFollow, sessionNo, setSessionMark, clearSessionMark,
   };

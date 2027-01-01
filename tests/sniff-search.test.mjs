@@ -92,6 +92,52 @@ test('正文按照原始换行分配标记，WS Hex 跨显示折行精确选中�
   assert.deepEqual(searchRange(hex, { scope: 'ws', offset: 32, match: 'cd' }, 'hex', 'hex'), { start: 65, end: 67 })
 })
 
+test('诊断跳回先校准断流摘要再定位，不丢匹配筛选，不跳过其他在途增量', async t => {
+  const initial = { ...row('a'), timestamp: '2026-07-01T10:00:00Z', revision: 1, streaming: true }
+  const p = await setup(t, [initial])
+  p.searchText.value = 'a.test'
+  const failed = { ...initial, revision: 3, streaming: false, error: 'interrupted' }
+  p.prepareSessionFilters(failed)
+  assert.equal(p.activeFilter.value, 'error')
+  assert.equal(p.searchText.value, 'a.test')
+  assert.equal((await p.revealSession('a')).error, 'interrupted')
+  assert.equal(ui.captureRevision.value, 1)
+  ui.applySniffBatch([{ ...initial, revision: 2 }, { ...row('b', 2), revision: 2 }])
+  p.prepareSessionFilters(initial)
+  assert.equal(p.activeFilter.value, 'error')
+  assert.equal(ui.loadedSniffSession('a').revision, 3)
+  assert.equal(ui.loadedSniffSession('b').revision, 2)
+  p.prepareSessionFilters({ ...failed, timestamp: '2026-07-01T11:00:00Z', revision: 4 })
+  assert.equal(ui.loadedSniffSession('a').revision, 3)
+  p.prepareSessionFilters({ ...initial, revision: 5 })
+  assert.equal(p.activeFilter.value, 'all')
+  assert.equal(p.searchText.value, 'a.test')
+  assert.equal(ui.loadedSniffSession('a').error, undefined)
+})
+
+test('从诊断页定位同域旧会话保留已加载历史和游标，防止同 ID 的异域摘要混入', async t => {
+  const p = await setup(t, [row('a', 7)], 'A.test')
+  p.activeFilter.value = 'HTTP'
+  p.searchText.value = 'a.test'
+  const latest = Array.from({ length: 500 }, (_, i) => row('a' + i, i + 7))
+  mock.page = () => ({ items: latest, hasMore: true, nextBefore: 7, revision: 2 })
+  assert.equal(await ui.loadSniffSessionsFromBackend(), true)
+  const pages = []
+  mock.page = (before, size, host) => {
+    pages.push([before, host])
+    return { items: [row('middle', 6), row('old', 3)], hasMore: false, revision: 2 }
+  }
+  mock.summary = id => id === 'old' ? row(id, 3) : { ...row(id, 1), host: 'b.test' }
+  assert.equal((await p.revealSession('old', undefined, 'a.test')).id, 'old')
+  assert.equal(await p.revealSession('replaced', undefined, 'a.test'), undefined)
+  assert.deepEqual(pages, [])
+  assert.equal(ui.historyHost.value, 'A.test')
+  assert.deepEqual(p.displaySessions.value.map(r => r.id), ['old', ...latest.map(r => r.id)])
+  await ui.loadSniffSessionsFromBackend({ earlier: true })
+  assert.deepEqual(pages, [[7, 'A.test']])
+  assert.deepEqual(p.displaySessions.value.map(r => r.id), ['old', 'middle', ...latest.map(r => r.id)])
+})
+
 test('定位 URL 或响应头后可恢复筛选、输入、跟尾和历史域名，不更改暂停状态', async t => {
   const p = await setup(t, [row('a')], 'a.test')
   p.historyControls.value.host = '未提交'

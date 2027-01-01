@@ -180,14 +180,16 @@ export async function loadSniffSessionsFromBackend({
   }
 }
 
-export async function ensureSniffSessionVisible(id, current = () => true) {
+export async function ensureSniffSessionVisible(id, current = () => true, targetHost = '') {
   if (!current() || sniffSessionIndex.has(id)) return;
-  // 取消筛选失败或快照已作废时，不将其他域名的搜索结果混入原页。
-  if (historyHost.value && !(await loadSniffSessionsFromBackend({ host: '', current }))) return;
+  // 同域的旧会话可以单独补入当前页，保留已加载的历史和翻页游标。
+  const changeHost = historyHost.value && hostKey(targetHost) !== hostKey(historyHost.value);
+  if (changeHost && !(await loadSniffSessionsFromBackend({ host: '', current }))) return;
   if (!current() || sniffSessionIndex.has(id)) return;
   const seq = loadSeq;
   try {
     const row = await GoApp.GetCaptureSummary(id);
+    if (historyHost.value && hostKey(row?.host) !== hostKey(historyHost.value)) return;
     if (seq === loadSeq && current() && row?.id === id && !sniffSessionIndex.has(id)) {
       sniffSessions.value = sortSessions([...sniffSessions.value, row]);
       rebuildIndex(sniffSessions.value);
