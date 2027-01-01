@@ -861,9 +861,13 @@ function getTableColumns(width) {
   ];
 }
 
+let navigationToken = 0;
 const proxyRowEventHandlers = {
   onClick: (params) => {
-    if (!params.event?.target?.closest?.('button')) dismissSearch();
+    if (!params.event?.target?.closest?.('button')) {
+      navigationToken++;
+      dismissSearch();
+    }
     rowEventHandlers.onClick(params);
   },
   onContextmenu: ({ rowData, event }) => {
@@ -901,7 +905,8 @@ async function backToSearch() {
 /** 外部跳转先等历史同步完成，避免初始化的第一页覆盖要定位的旧会话。 */
 async function openSession(id, key = null) {
   const generation = pageGeneration;
-  const current = () => generation === pageGeneration && props.active;
+  const token = ++navigationToken;
+  const current = () => token === navigationToken && generation === pageGeneration && props.active;
   await viewReady;
   if (!current()) return;
   if (key) {
@@ -923,12 +928,17 @@ async function openSession(id, key = null) {
     toastWarning('此会话暂时无法定位，请刷新抓包摘要');
     return;
   }
-  if (row) await onRowClick(row);
+  if (row && await onRowClick(row, { key, current }) === false && current()) {
+    toastWarning('原会话已被清理或替换，请刷新抓包摘要');
+  }
 }
 
 defineExpose({
   openSession,
-  openSearchMatch,
+  openSearchMatch(hit) {
+    navigationToken++;
+    return openSearchMatch(hit);
+  },
   startCapture,
   stopCapture,
   startTransparentCapture,

@@ -99,8 +99,9 @@ function flushPendingOps() {
 // 以序号游标分页，未提交的事件在快照提交后重放。翻页不应覆盖更新过的行。
 export async function loadSniffSessionsFromBackend({
   earlier = false, all = false, host = historyHost.value, preserveRange = false, reconcile = false,
+  current = /** @type {() => boolean} */ (() => true),
 } = {}) {
-  if (earlier && (!historyHasMore.value || historyLoading.value)) return;
+  if (!current() || (earlier && (!historyHasMore.value || historyLoading.value))) return;
   const seq = ++loadSeq;
   activeLoadSeq = seq;
   historyLoading.value = true;
@@ -121,7 +122,7 @@ export async function loadSniffSessionsFromBackend({
   try {
     for (;;) {
       const page = await GoApp.GetCapturePage(cursor, pageSize, selectedHost);
-      if (seq !== loadSeq) return;
+      if (seq !== loadSeq || !current()) return;
       // 从第一页的版本开始追补，后续分页期间发生的变更不能被跳过。
       if (!cursor && Number.isSafeInteger(page.revision) && page.revision >= 0) revision = page.revision;
       for (const item of page.items) {
@@ -163,7 +164,7 @@ export async function loadSniffSessionsFromBackend({
     }
     return true;
   } catch (e) {
-    if (seq === loadSeq) toastError('读取会话历史失败，' + (e?.message || String(e)));
+    if (seq === loadSeq && current()) toastError('读取会话历史失败，' + (e?.message || String(e)));
   } finally {
     if (seq === loadSeq) {
       activeLoadSeq = 0;
@@ -173,21 +174,21 @@ export async function loadSniffSessionsFromBackend({
   }
 }
 
-export async function ensureSniffSessionVisible(id) {
-  if (sniffSessionIndex.has(id)) return;
+export async function ensureSniffSessionVisible(id, current = () => true) {
+  if (!current() || sniffSessionIndex.has(id)) return;
   // 取消筛选失败或快照已作废时，不将其他域名的搜索结果混入原页。
-  if (historyHost.value && !(await loadSniffSessionsFromBackend({ host: '' }))) return;
-  if (sniffSessionIndex.has(id)) return;
+  if (historyHost.value && !(await loadSniffSessionsFromBackend({ host: '', current }))) return;
+  if (!current() || sniffSessionIndex.has(id)) return;
   const seq = loadSeq;
   try {
     const row = await GoApp.GetCaptureSummary(id);
-    if (seq === loadSeq && !sniffSessionIndex.has(id)) {
+    if (seq === loadSeq && current() && row?.id === id && !sniffSessionIndex.has(id)) {
       sniffSessions.value = sortSessions([...sniffSessions.value, row]);
       rebuildIndex(sniffSessions.value);
       historyPageRevision.value += 1;
     }
   } catch (e) {
-    if (seq === loadSeq) toastError(e?.message || String(e));
+    if (seq === loadSeq && current()) toastError(e?.message || String(e));
   }
 }
 

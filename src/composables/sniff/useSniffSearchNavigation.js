@@ -1,5 +1,6 @@
 import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { historyHost, historyLoading, loadSniffSessionsFromBackend } from '../useSniffSessions'
+import { historyHost, loadSniffSessionsFromBackend } from '../useSniffSessions'
+import { sameSniffSession, sniffSessionKey } from '@/utils/sniffTraffic'
 import { searchRange } from '@/utils/sniffSearch'
 import { wsFrameId } from '@/utils/sniff'
 
@@ -12,6 +13,7 @@ const panes = {
   ws: ['messages'],
 }
 const loading = { message: '正在定位…' }
+const replaced = { message: '原会话已被清理或替换，请重新搜索' }
 const unavailable = { message: '详情与搜索片段不一致，内容可能已变更、截断或使用旧编码' }
 
 export function useSniffSearchNavigation(proxy, { activeFilter, searchText, mainRef, historyControls }) {
@@ -20,6 +22,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
   const pending = ref(false)
   const error = ref('')
   let previous
+  let generation = 0
 
   function setHttpPane({ side, tab }) {
     if (!tab) return
@@ -57,6 +60,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
   })
 
   async function openSearchMatch(result) {
+    generation++
     const [side, tab] = panes[result.match.scope] || []
     const hit = { ...result, side, tab }
     const current = () => target.value === hit
@@ -74,14 +78,19 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
       if (!current()) return
       const row = await proxy.revealSession(hit.id, current)
       if (!current()) return
-      if (row?.id !== hit.id || (hit.seq && row.seq && row.seq !== hit.seq)) {
-        error.value = '会话已被清理或无法读取，请重新搜索'
+      if (!sameSniffSession(hit, row)) {
+        error.value = replaced.message
         return
       }
       // 在加载详情前确定子页，避免定位正文时顺带读取整份原始报文。
       setHttpPane(hit)
-      await proxy.onRowClick(row)
-      if (!current() || selectedId.value !== hit.id) return
+      const opened = await proxy.onRowClick(row, { key: sniffSessionKey(row), current })
+      if (!current()) return
+      if (opened === false) {
+        error.value = replaced.message
+        return
+      }
+      if (selectedId.value !== hit.id) return
       if (side === 'messages') {
         proxy.sideTab.value = 'messages'
         selectFrame(hit, proxy.wsMessages.value)
@@ -113,6 +122,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
     if (!selectedId.value) return { message: '当前会话已关闭或被清理' }
     const { side, tab, match, mode } = hit
     if (selectedId.value !== hit.id || side !== proxy.sideTab.value) return {}
+    if (!sameSniffSession(hit, proxy.selected.value)) return replaced
     const request = side === 'req'
     if (tab && (request ? proxy.reqTab : proxy.resTab).value !== tab) return {}
     let range
@@ -147,6 +157,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
   })
 
   function dismissSearch() {
+    generation++
     target.value = null
     previous = null
     pending.value = false
@@ -155,15 +166,18 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
   async function returnToSearch() {
     const saved = previous
     if (!saved) return
-    const restoreHost = historyHost.value !== saved.host || (pending.value && saved.host && historyLoading.value)
+    const restoreHost = historyHost.value !== saved.host
     if (target.value?.id === selectedId.value) proxy.closeDetail()
     dismissSearch()
+    const returning = generation
+    const current = () => returning === generation
     activeFilter.value = saved.filter
     searchText.value = saved.text
     proxy.followTail.value = saved.follow
-    if (restoreHost) await loadSniffSessionsFromBackend({ host: saved.host })
-    if (!target.value && historyControls?.value && saved.draft != null) historyControls.value.host = saved.draft
-    return !target.value
+    if (restoreHost) await loadSniffSessionsFromBackend({ host: saved.host, current })
+    if (!current()) return false
+    if (historyControls?.value && saved.draft != null) historyControls.value.host = saved.draft
+    return true
   }
 
   onScopeDispose(dismissSearch)

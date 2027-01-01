@@ -2,6 +2,7 @@ import { markRaw, onScopeDispose, ref, watch } from 'vue';
 import * as GoApp from '@/desktop/api';
 import { applySniffBatch, loadedSniffSession } from '@/composables/useSniffSessions';
 import { wsFrameId } from '@/utils/sniff';
+import { sameSniffSession } from '@/utils/sniffTraffic';
 import { readWsUpdates } from './wsPages';
 
 // 新版摘要是完整的行，空字段在序列化时被省略。旧事件仍允许局部更新。
@@ -256,10 +257,18 @@ export function useSniffSelection({
     }, 120);
   };
 
-  const onRowClick = async (row) => {
-    if (!row?.id) return;
+  // 搜索和诊断跳转必须先验证原始详情。摘要合并可能覆盖详情的序号或时间戳。
+  // false 表示原记录已失效，切换选区或取消则不再通知发起方。
+  const onRowClick = async (row, { key = null, current = /** @type {() => boolean} */ (() => true) } = {}) => {
+    if (!row?.id || !current()) return;
     resetWsRefresh();
     const token = ++detailLoadToken;
+    const activeRequest = () => token === detailLoadToken && selectedId.value === row.id && current();
+    const matchesKey = (detail) => {
+      if (!key) return true;
+      const latest = loadedSniffSession(row.id);
+      return sameSniffSession(key, detail) && (!latest || sameSniffSession(key, latest));
+    };
     detailLoading.value = true;
     if (selectedId.value !== row.id) {
       detailParts.value = {};
@@ -281,7 +290,11 @@ export function useSniffSelection({
     }
     try {
       let detail = await fetchCaptureDetail(row.id);
-      if (token !== detailLoadToken || selectedId.value !== row.id) return;
+      if (!activeRequest()) return;
+      if (!matchesKey(detail)) {
+        closeDetail();
+        return false;
+      }
       if (detail) {
         selected.value = mergeDetail(detail, loadedSniffSession(row.id));
         syncBodyViewModes(detail);
@@ -301,8 +314,14 @@ export function useSniffSelection({
         ) {
           try {
             await GoApp.StartHTTPDissect(detail.id, detail.dissectorId || '');
+            if (!activeRequest()) return;
             const again = await fetchCaptureDetail(detail.id);
-            if (token === detailLoadToken && again && selectedId.value === row.id) {
+            if (!activeRequest()) return;
+            if (!matchesKey(again)) {
+              closeDetail();
+              return false;
+            }
+            if (again) {
               selected.value = again;
               detail = again;
               dFrames = Array.isArray(again.dissectFrames) ? again.dissectFrames : [];
@@ -317,15 +336,26 @@ export function useSniffSelection({
             console.error('retry http dissect for inbound', e);
           }
         }
+        if (!activeRequest()) return;
         if (!['timing', 'rules'].includes(sideTab.value)) sideTab.value = pickDefaultSideTab(detail, dFrames);
         if (resTab.value !== 'raw' && resTab.value !== 'body') {
           resTab.value = showResRawTab.value ? 'raw' : 'body';
         }
         if (detail.protocol === 'WebSocket') await runWsDetailRefresh(row.id);
+        if (!activeRequest()) return;
+        if (!matchesKey(selected.value)) {
+          closeDetail();
+          return false;
+        }
+        if (key) return true;
       }
     } catch (e) {
-      if (token === detailLoadToken) {
+      if (activeRequest()) {
         console.error('GetCaptureDetail', e);
+        if (key) {
+          closeDetail();
+          return false;
+        }
       }
     } finally {
       if (token === detailLoadToken) detailLoading.value = false;

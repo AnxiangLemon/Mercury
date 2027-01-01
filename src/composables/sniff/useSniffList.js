@@ -189,8 +189,9 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
 
   /** 滚动到指定会话；暂停或防抖期间也立即刷新列表 */
   const revealSession = async (id, current = () => true) => {
+    if (!current()) return;
     followTail.value = false;
-    await ensureSniffSessionVisible(id);
+    await ensureSniffSessionVisible(id, current);
     if (!current()) return;
     effectiveSearch.value = String(unref(searchText) || '');
     recomputeDisplaySessions();

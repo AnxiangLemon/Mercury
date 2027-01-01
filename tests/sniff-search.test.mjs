@@ -188,7 +188,7 @@ test('WS 根据稳定帧号定位，滚动淘汰后不误选其他帧，兼容�
 test('快速选择后忽略过期详情，应对搜索结果已不存在，返回后在途查询不能覆盖当前列表', async t => {
   const p = await setup(t, [row('a'), row('b', 2)])
   const late = Promise.withResolvers()
-  mock.detail = id => id === 'a' ? late.promise : { ...row(id), responseBody: '定位' }
+  mock.detail = id => id === 'a' ? late.promise : { ...row(id, 2), responseBody: '定位' }
   const first = p.openSearchMatch(hit('a', 'reqHeader', '', '定位'))
   await settle()
   await p.openSearchMatch(hit('b', 'respBody', '', '定位'))
@@ -209,6 +209,93 @@ test('快速选择后忽略过期详情，应对搜索结果已不存在，返�
   summary.resolve(row('slow', 3))
   await opening
   assert.notEqual(p.selected.value?.id, 'slow')
+  assert.deepEqual(ui.sniffSessions.value.map(item => item.id), ['a', 'b'])
   assert.equal(p.followTail.value, true)
   assert.equal(p.searchTarget.value, null)
+})
+
+test('列表命中后 ID 被复用，先核对原始详情，再合并摘要，不高亮替换后的会话', async t => {
+  const p = await setup(t, [row('a', 11), row('b', 12)])
+  for (const revision of [12345, 0]) {
+    mock.detail = id => ({ ...row(id, 91), requestBody: 'abc', revision })
+    await p.openSearchMatch({ ...hit('a', 'reqBody', '', 'abc'), seq: 11 })
+    assert.match(p.searchPosition.value.message, /替换/)
+    assert.equal(p.searchPosition.value.range, undefined)
+    assert.equal(p.selected.value, null)
+  }
+})
+
+test('按摘要键跳转时核对时间戳，普通打开不受搜索校验影响，取消后不关闭新选区', async t => {
+  const a = { ...row('a', 11), timestamp: '2026-01-01T00:00:00Z' }
+  const b = row('b', 12)
+  const p = await setup(t, [a, b])
+  const replaced = { ...a, timestamp: '2026-01-02T00:00:00Z', revision: 45 }
+  mock.detail = () => replaced
+  assert.equal(await p.onRowClick(a, { key: a }), false)
+  assert.equal(p.selected.value, null)
+  await p.onRowClick(a)
+  assert.equal(p.selected.value.timestamp, replaced.timestamp)
+  const late = Promise.withResolvers()
+  mock.detail = id => id === 'a' ? late.promise : b
+  let current = true
+  const opening = p.onRowClick(a, { key: a, current: () => current })
+  current = false
+  await p.onRowClick(b)
+  late.resolve(replaced)
+  assert.equal(await opening, undefined)
+  assert.equal(p.selected.value?.id, 'b')
+})
+
+test('跨域搜索在途时切换搜索或普通选中，迟到整页不得替换当前域名、选区和排队增量', async t => {
+  const p = await setup(t, [row('a', 11), row('b', 12)], 'a.test')
+  for (const manual of [true, false]) {
+    const late = Promise.withResolvers()
+    mock.page = () => late.promise
+    const first = p.openSearchMatch(hit('off-host', 'url', '', 'https'))
+    await settle()
+    assert.equal(ui.historyLoading.value, true)
+    if (manual) {
+      p.dismissSearch()
+      await p.onRowClick(row('b', 12))
+    } else {
+      await p.openSearchMatch(hit('b', 'url', '', 'https'))
+    }
+    ui.applySniffBatch([row('queued', 13)])
+    late.resolve({
+      items: Array.from({ length: 500 }, (_, i) => ({ ...row(i ? 'other' + i : 'off-host', 999 - i), host: 'b.test' })),
+      hasMore: true, nextBefore: 500,
+    })
+    await first
+    await settle()
+    assert.equal(ui.historyHost.value, 'a.test')
+    assert.equal(ui.historyLoading.value, false)
+    assert.deepEqual(ui.sniffSessions.value.map(item => item.id), ['a', 'b', 'queued'])
+    assert.equal(p.selected.value?.id, 'b')
+    if (!manual) assert.equal(p.searchPosition.value.range.start, 5)
+  }
+})
+
+test('返回搜索后在途详情和跨域页不会写入，已经在原域名时不重复发起恢复查询', async t => {
+  const p = await setup(t, [row('a', 11)], 'a.test')
+  const late = Promise.withResolvers()
+  mock.detail = () => late.promise
+  const first = p.openSearchMatch(hit('a', 'reqBody', '', 'abc'))
+  await settle()
+  await p.returnToSearch()
+  late.resolve({ ...row('a', 91), requestBody: 'abc' })
+  await first
+  assert.equal(p.selected.value, null)
+  assert.equal(p.searchTarget.value, null)
+  const page = Promise.withResolvers()
+  let reads = 0
+  mock.page = () => ++reads === 1 ? page.promise : { items: [], hasMore: false }
+  const second = p.openSearchMatch(hit('other', 'url', '', 'https'))
+  await settle()
+  await p.returnToSearch()
+  page.resolve({ items: [row('other')], hasMore: false })
+  await second
+  assert.equal(reads, 1)
+  assert.equal(ui.historyHost.value, 'a.test')
+  assert.deepEqual(ui.sniffSessions.value.map(item => item.id), ['a'])
+  assert.equal(p.searchText.value, '原筛选')
 })
