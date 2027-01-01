@@ -500,9 +500,7 @@ impl CaptureManager {
             }
         }
 
-        self.request_count.store(0, Ordering::Relaxed);
-        self.monitor.reset_run();
-        *self.last_request.write() = Default::default();
+        self.reset_request_stats();
         let session = session::Session::default();
         *active = Some(session.clone());
         *self.runtime_handle.lock() = tokio::runtime::Handle::try_current().ok();
@@ -717,14 +715,21 @@ impl CaptureManager {
                 .lock()
                 .as_ref()
                 .is_some_and(session::Session::draining);
+        let (request_count, last_request) = {
+            let last = self.last_request.read();
+            (
+                self.request_count.load(Ordering::Relaxed),
+                last.description.clone(),
+            )
+        };
         CaptureStatus {
             revision: self.store.revision(),
             draining,
             running,
             port: self.port(),
             mitm_enabled: self.mitm_enabled(),
-            request_count: self.request_count.load(Ordering::Relaxed),
-            last_request: self.last_request.read().description.clone(),
+            request_count,
+            last_request,
             system_proxy_enabled: running && sys.state == "active",
             system_proxy_server: sys.server,
             system_proxy_state: sys.state.to_owned(),
@@ -1564,7 +1569,7 @@ impl CaptureManager {
                     app_name,
                     rule_trace,
                 );
-                self.record_capture(cap).await;
+                self.record_capture_for_run(cap, activity.run).await;
                 let mut builder = Response::builder()
                     .status(StatusCode::from_u16(short.status).unwrap_or(StatusCode::BAD_GATEWAY));
                 if let Ok(v) = HeaderValue::from_str(&short.content_type) {
@@ -1743,7 +1748,7 @@ impl CaptureManager {
                     app_name,
                     rule_trace,
                 );
-                self.record_capture(cap).await;
+                self.record_capture_for_run(cap, activity.run).await;
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
                     .body(full_body(e))
@@ -1789,7 +1794,7 @@ impl CaptureManager {
             ws_cap.id = session_id.clone();
             ws_cap.timings = timing.map(|t| t.phases(started, ws_cap.duration));
             let ws_seq = ws_cap.seq;
-            let admitted = self.record_capture(ws_cap).await;
+            let admitted = self.record_capture_for_run(ws_cap, activity.run).await;
 
             let mgr = self.clone();
             if let Some(client_up) = client_upgrade {
@@ -1880,7 +1885,7 @@ impl CaptureManager {
                     rule_trace,
                 );
                 cap.timings = timing.map(|t| t.phases(started, duration));
-                self.record_capture(cap).await;
+                self.record_capture_for_run(cap, activity.run).await;
                 return error_response(StatusCode::BAD_GATEWAY, error);
             }
         };
@@ -1987,7 +1992,7 @@ impl CaptureManager {
                 activity,
             ))
         } else {
-            self.record_capture(cap).await;
+            self.record_capture_for_run(cap, activity.run).await;
             Response::new(full_body(wire))
         };
         *response.status_mut() =
@@ -2054,7 +2059,6 @@ impl CaptureManager {
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(2);
         let mgr = self.clone();
         session::spawn_finalizing(move |cancel| async move {
-            let _activity = activity;
             // Register and finalize in the same tracked task. Cancellation while
             // waiting for SQLite must not leave a permanently live history row.
             let id = cap.id.clone();
@@ -2065,7 +2069,8 @@ impl CaptureManager {
             let mut error = String::new();
             // History owns the upload after admission. Do not retain a second
             // decoded copy (or its lease) for the lifetime of a response.
-            let admitted = mgr.record_capture(cap).await;
+            let admitted = mgr.record_capture_for_run(cap, activity.run).await;
+            let _activity = activity;
             if !admitted {
                 observer = None;
             }
@@ -2186,6 +2191,10 @@ impl CaptureManager {
     }
 
     async fn record_capture(self: &Arc<Self>, cap: CaptureRequest) -> bool {
+        self.record_capture_for_run(cap, self.monitor.run()).await
+    }
+
+    async fn record_capture_for_run(self: &Arc<Self>, cap: CaptureRequest, run: u64) -> bool {
         if !self.store.accepts_host(&cap.host) {
             return false;
         }
@@ -2198,22 +2207,12 @@ impl CaptureManager {
             // commits. Account for its outcome in the job that drain waits for.
             let result = mgr.store.upsert(cap);
             drop(writer);
+            mgr.note_admission(run, result.as_ref());
             let Some(summary) = result else {
-                mgr.monitor.rejected.fetch_add(1, Ordering::Relaxed);
                 return false;
             };
-            mgr.request_count.fetch_add(1, Ordering::Relaxed);
-            if !mgr.store.is_temporary() {
-                let description = format!("{} {}", summary.method, summary.url);
-                {
-                    let mut last = mgr.last_request.write();
-                    // Older requests can finish later. Preserve the legacy description
-                    // while keeping the most recent request start time for diagnostics.
-                    last.description = description;
-                    last.latest_at = last.latest_at.max(Some(summary.timestamp));
-                }
-                mgr.enqueue_summary(summary);
-            }
+            // History spans restarts. A late commit must still reach the UI.
+            mgr.enqueue_summary(summary);
             true
         })
         .await
@@ -2224,7 +2223,7 @@ impl CaptureManager {
                 false
             }
             Err(e) => {
-                self.monitor.rejected.fetch_add(1, Ordering::Relaxed);
+                self.note_admission(run, None);
                 self.emit_warn(format!("保存会话失败: {e}"));
                 false
             }

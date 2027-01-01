@@ -1,7 +1,7 @@
 //! Keep only fixed-size counters on the forwarding path. Snapshots, disk
 //! queries and rate calculations are demand driven, with no sampler task.
 use super::{CaptureManager, ws_writer};
-use crate::types::{MAX_CAPTURE_SESSIONS, MAX_CAPTURE_STORE_BYTES};
+use crate::types::{CaptureSummary, MAX_CAPTURE_SESSIONS, MAX_CAPTURE_STORE_BYTES};
 use serde_json::{Value, json};
 use std::io::{self, IoSlice};
 use std::path::Path;
@@ -15,18 +15,18 @@ use tokio::net::TcpStream;
 
 #[derive(Default)]
 pub(super) struct Counters {
+    run: AtomicU64,
     connections: AtomicU64,
     requests: AtomicU64,
     upload: AtomicU64,
     download: AtomicU64,
-    pub(super) rejected: AtomicU64,
+    rejected: AtomicU64,
     ws_queue_dropped: AtomicU64,
 }
 
 impl Counters {
-    pub(super) fn reset_run(&self) {
-        self.rejected.store(0, Relaxed);
-        self.ws_queue_dropped.store(0, Relaxed);
+    pub(super) fn run(&self) -> u64 {
+        self.run.load(Relaxed)
     }
 
     pub(super) fn ws_queue_drop(&self) {
@@ -35,7 +35,10 @@ impl Counters {
 
     pub(super) fn request(self: &Arc<Self>) -> RequestActivity {
         self.requests.fetch_add(1, Relaxed);
-        RequestActivity(self.clone())
+        RequestActivity {
+            counters: self.clone(),
+            run: self.run(),
+        }
     }
 
     pub(super) fn connect(self: &Arc<Self>, socket: TcpStream) -> Client {
@@ -47,11 +50,14 @@ impl Counters {
     }
 }
 
-pub(super) struct RequestActivity(Arc<Counters>);
+pub(super) struct RequestActivity {
+    counters: Arc<Counters>,
+    pub(super) run: u64,
+}
 
 impl Drop for RequestActivity {
     fn drop(&mut self) {
-        self.0.requests.fetch_sub(1, Relaxed);
+        self.counters.requests.fetch_sub(1, Relaxed);
     }
 }
 
@@ -124,6 +130,39 @@ impl AsyncWrite for Client {
 }
 
 impl CaptureManager {
+    // The stop epoch advances too early: commits that finish during shutdown
+    // belong to the stopped run until the next successful listener start.
+    pub(super) fn reset_request_stats(&self) {
+        let mut last = self.last_request.write();
+        *last = Default::default();
+        self.request_count.store(0, Relaxed);
+        self.monitor.rejected.store(0, Relaxed);
+        self.monitor.ws_queue_dropped.store(0, Relaxed);
+        self.monitor.run.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn note_admission(&self, run: u64, summary: Option<&CaptureSummary>) {
+        let description = summary
+            .filter(|_| !self.store.is_temporary())
+            .map(|row| format!("{} {}", row.method, row.url));
+        // Redirected connections have their own cancellation scope. Check and
+        // update under the same lock as reset, never across storage or callbacks.
+        let mut last = self.last_request.write();
+        if run != self.monitor.run() {
+            return;
+        }
+        let Some(summary) = summary else {
+            self.monitor.rejected.fetch_add(1, Relaxed);
+            return;
+        };
+        self.request_count.fetch_add(1, Relaxed);
+        if let Some(description) = description {
+            last.description = description;
+            // An older request may finish later than a more recent one.
+            last.latest_at = last.latest_at.max(Some(summary.timestamp));
+        }
+    }
+
     pub(crate) fn monitor_snapshot(&self) -> Value {
         static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
         let usage = self.store.usage();
@@ -218,15 +257,37 @@ mod tests {
 
     #[tokio::test]
     async fn stop_during_commit_counts_the_admitted_request() {
-        check_stopped_write(true).await;
+        check_stopped_write(true, false).await;
     }
 
     #[tokio::test]
     async fn stop_during_rollback_counts_the_rejected_request() {
-        check_stopped_write(false).await;
+        check_stopped_write(false, false).await;
     }
 
-    async fn check_stopped_write(admit: bool) {
+    #[tokio::test]
+    async fn restart_keeps_the_previous_commit_out_of_new_statistics_but_not_history() {
+        check_stopped_write(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_the_previous_rejection_out_of_new_statistics() {
+        check_stopped_write(false, true).await;
+    }
+
+    async fn start_isolated_listener(svc: &CaptureService) {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        svc.proxy
+            .start("127.0.0.1", port, false, false)
+            .await
+            .unwrap();
+    }
+
+    async fn check_stopped_write(admit: bool, restart: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let (entered, wait) = oneshot::channel();
         let (resume, paused) = std::sync::mpsc::channel();
@@ -261,7 +322,17 @@ mod tests {
                 .unwrap();
         }
         let run = Session::default();
-        *svc.proxy.session.lock() = Some(run.clone());
+        if restart {
+            // Redirected connections are tracked independently of the ordinary
+            // listener. Its restart need not wait for their outstanding writes.
+            start_isolated_listener(&svc).await;
+        } else {
+            *svc.proxy.session.lock() = Some(run.clone());
+        }
+        let (notified, mut batches) = tokio::sync::mpsc::unbounded_channel();
+        svc.proxy.set_on_batch(move |batch| {
+            let _ = notified.send(batch);
+        });
         let proxy = svc.proxy.clone();
         let (returned, cancelled) = oneshot::channel();
         run.spawn(async move {
@@ -271,19 +342,68 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        if restart {
+            run.stop();
+        }
         svc.proxy.stop().unwrap();
         assert!(cancelled.await.is_err());
         assert!(run.draining());
+        if restart {
+            start_isolated_listener(&svc).await;
+        }
         resume.send(()).unwrap();
         run.drain().await.unwrap();
 
+        if admit {
+            let batch = tokio::time::timeout(Duration::from_secs(2), batches.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].id, "new");
+        }
         let report = svc.dispatch("GetCaptureMonitor", &[]).await.unwrap();
+        assert_eq!(report["running"], restart);
         assert_eq!(report["historyCount"], u64::from(admit));
-        assert_eq!(report["requestCount"], u64::from(admit));
-        assert_eq!(report["rejectedCount"], u64::from(!admit));
+        assert_eq!(report["requestCount"], u64::from(admit && !restart));
+        assert_eq!(report["rejectedCount"], u64::from(!admit && !restart));
         let status = svc.proxy.status();
-        assert_eq!(status.request_count, u64::from(admit));
-        assert_eq!(status.last_request.is_empty(), !admit);
+        assert_eq!(status.request_count, u64::from(admit && !restart));
+        assert_eq!(status.last_request.is_empty(), !admit || restart);
+        assert_eq!(
+            svc.proxy.last_request.read().latest_at.is_none(),
+            !admit || restart
+        );
+        if restart {
+            svc.proxy.stop_and_wait().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn late_registration_does_not_overwrite_a_newer_listener_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = CaptureService::isolated(Context::new(tmp.path().to_owned()));
+        start_isolated_listener(&svc).await;
+        let old = svc.proxy.monitor.request();
+        svc.proxy.stop_and_wait().await.unwrap();
+        start_isolated_listener(&svc).await;
+        let row = |id: &str| CaptureRequest {
+            id: id.into(),
+            method: "GET".into(),
+            url: format!("http://local.invalid/{id}"),
+            ..Default::default()
+        };
+        assert!(svc.proxy.record_capture(row("current")).await);
+        assert!(
+            svc.proxy
+                .record_capture_for_run(row("earlier"), old.run)
+                .await
+        );
+        let status = svc.proxy.status();
+        assert_eq!(status.request_count, 1);
+        assert!(status.last_request.ends_with("/current"));
+        assert_eq!(svc.proxy.store.session_count(), 2);
+        svc.proxy.stop_and_wait().await.unwrap();
     }
 
     #[tokio::test]
