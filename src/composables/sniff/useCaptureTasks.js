@@ -21,6 +21,11 @@ function capturing(task, now) {
   return task?.phase === 'running' && !(Date.parse(task.expiresAt) <= now) && !(task.count >= task.maxSessions)
 }
 
+function readable(task, now) {
+  if (task?.phase !== 'finished') return capturing(task, now)
+  return !task.awaitingStatus && task.cleanupSeconds !== 0 && !(Date.parse(task.cleanupAt) <= now)
+}
+
 function integer(value) {
   return /^\d+$/.test(String(value).trim()) ? Number(value) : NaN
 }
@@ -61,6 +66,7 @@ export function useCaptureTasks() {
   const active = computed(() => tasks.value.find(task => task.phase !== 'finished'))
   const now = ref(Date.now())
   const canPreview = computed(() => capturing(selected.value, now.value))
+  const canReadPage = computed(() => readable(selected.value, now.value))
   const rows = shallowRef([]), cursors = shallowRef([0]), nextBefore = ref(0)
   const preview = shallowRef(null), previewBusy = ref(false), pageBusy = ref(false)
   const action = ref(''), notice = ref(''), listError = ref(''), cleared = ref(false)
@@ -99,10 +105,9 @@ export function useCaptureTasks() {
       select('')
       cleared.value = true
     }
-    if (!canPreview.value) {
-      hidePreview()
-      if (selected.value?.cleanupSeconds === 0) resetPage()
-    }
+    // 本机时钟只能决定是否继续展示缓存，不能据此判定监听器已经停止。
+    if (selected.value && !canReadPage.value) resetPage()
+    else if (!canPreview.value) hidePreview()
     const deadlines = retained.map(task => task.phase === 'running' ? task.expiresAt : task.cleanupAt)
       .map(date => Date.parse(date)).filter(end => end > now.value)
     if (deadlines.length) clockTimer = setTimeout(tick, Math.min(1000, Math.min(...deadlines) - now.value))
@@ -110,8 +115,7 @@ export function useCaptureTasks() {
 
   async function loadPage(path = cursors.value) {
     const task = selected.value
-    if (!open.value || !task || pageBusy.value) return
-    if (task.cleanupSeconds === 0 && !capturing(task, Date.now())) return
+    if (!open.value || !readable(task, Date.now()) || pageBusy.value) return
     if (path !== cursors.value) hidePreview()
     const token = ++pageVersion
     const before = path.at(-1)
@@ -119,6 +123,7 @@ export function useCaptureTasks() {
     try {
       const page = await api.GetCaptureTaskPage(task.id, before, 100)
       if (token !== pageVersion) return
+      if (!readable(selected.value, Date.now())) return resetPage()
       if (!Array.isArray(page?.items) || (page.hasMore && (!Number.isSafeInteger(page.nextBefore)
         || page.nextBefore <= 0 || (before && page.nextBefore >= before)))) throw new Error()
       rows.value = page.items.map(summary)
@@ -189,7 +194,7 @@ export function useCaptureTasks() {
     }
   }
 
-  // 仅在 Sniff 页可见且有活动任务时轮询。操作期间作废旧列表，之后合并刷新。
+  // Sniff 可见时仅轮询活动任务和待确认的停止结果。操作期间作废旧列表，之后合并刷新。
   function refresh() {
     if (!visible || action.value) return
     if (reading) {
@@ -203,7 +208,7 @@ export function useCaptureTasks() {
         queued = false
         return refresh()
       }
-      if (visible && active.value) timer = setTimeout(refresh, 1000)
+      if (visible && (active.value || tasks.value.some(task => task.awaitingStatus))) timer = setTimeout(refresh, 1000)
     })
     return reading
   }
@@ -262,7 +267,11 @@ export function useCaptureTasks() {
     if (task?.phase !== 'running') return
     return update('stop', async () => {
       await api.StopCaptureTask(task.id)
-      tasks.value = tasks.value.map(item => item.id === task.id ? { ...item, phase: 'stopping' } : item)
+      // 停止成功表示后端已完成收尾。列表暂不可用时，旧页立即作废，条目最多再保留配置的时长。
+      // 下一次列表读取成功后，以后端的实际结束时间和 cleanupAt 为准。
+      const cleanupAt = new Date(Date.now() + task.cleanupSeconds * 1000).toISOString()
+      tasks.value = tasks.value.map(item => item.id === task.id
+        ? { ...item, phase: 'finished', awaitingStatus: true, cleanupAt } : item)
     }, '停止任务失败，请刷新状态后重试。')
   }
 
@@ -279,6 +288,6 @@ export function useCaptureTasks() {
   return {
     open, tasks, draft, selected, active, rows, cursors, nextBefore, preview, previewBusy, pageBusy,
     action, notice, listError, setVisible, setOpen, refresh, select, loadPage, hidePreview, showPreview,
-    start, stop, remove, now, canPreview, cleared, opening,
+    start, stop, remove, now, canPreview, canReadPage, cleared, opening,
   }
 }

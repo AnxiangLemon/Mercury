@@ -300,3 +300,81 @@ test('a failed read of an already removed task refreshes only the list and clear
   assert.deepEqual(state.tasks.value, list)
   assert.deepEqual(state.rows.value, [])
 })
+
+for (const end of ['manual', 'timeout', 'stopping']) {
+  test(end + ' cannot keep a URL or restore a pending page if status stays unavailable', async t => {
+    const advance = clock(t)
+    const list = [{ ...running, expiresAt: after(end === 'timeout' ? 1500 : 300000), cleanupSeconds: 1 }, finished]
+    const state = await setup(t, list)
+    assert.equal(state.rows.value[0].url, 'https://example.test/path')
+    const stop = t.mock.method(ui.mock, 'stop')
+    const delayed = Promise.withResolvers()
+    const pages = t.mock.method(ui.mock, 'page', () => delayed.promise)
+    const pending = state.loadPage([0, 2])
+    if (end === 'stopping') {
+      list[0] = { ...list[0], phase: 'stopping' }
+      await state.refresh()
+    }
+    ui.mock.list = async () => { throw Error('unavailable') }
+    if (end === 'manual') await state.stop()
+    await advance(8000)
+    assert.deepEqual(state.rows.value, [])
+    assert.equal(state.pageBusy.value, false)
+    delayed.resolve(page(99))
+    await pending
+    await state.loadPage()
+    assert.equal(pages.mock.callCount(), 1)
+    assert.deepEqual(state.rows.value, [])
+    assert.equal(stop.mock.callCount(), end === 'manual' ? 1 : 0)
+    assert.ok(state.tasks.value.some(task => task.id === 'two'))
+    if (end === 'manual') {
+      assert.equal(state.active.value, undefined)
+      assert.equal(state.selected.value, undefined)
+    }
+  })
+}
+
+test('manual stop drops the running page, then uses the actual cleanup deadline when status recovers', async t => {
+  const advance = clock(t)
+  const state = await setup(t, [{ ...running, cleanupSeconds: 20 }])
+  const pages = t.mock.method(ui.mock, 'page', async () => page(3))
+  ui.mock.list = async () => { throw Error('unavailable') }
+  await state.stop()
+  assert.deepEqual(state.rows.value, [])
+  assert.equal(state.canReadPage.value, false)
+  await state.select('one')
+  assert.equal(pages.mock.callCount(), 0)
+  const cleanupAt = after(2500)
+  ui.mock.list = async () => [{ ...finished, id: 'one', cleanupAt }]
+  await advance(1000)
+  assert.equal(state.selected.value.cleanupAt, cleanupAt)
+  assert.equal(state.canReadPage.value, true)
+  assert.equal(state.rows.value[0].seq, 3)
+  assert.equal(pages.mock.callCount(), 1)
+  await advance(1500)
+  assert.equal(state.selected.value, undefined)
+  assert.deepEqual(state.rows.value, [])
+})
+
+test('the local clock can hide stale rows without releasing a running listener or issuing start/stop calls', async t => {
+  const advance = clock(t)
+  const before = Date.now()
+  const task = { ...running, expiresAt: after(3000), cleanupSeconds: 1 }
+  const state = await setup(t, [task])
+  const pages = t.mock.method(ui.mock, 'page', async () => page(3))
+  const starts = t.mock.method(ui.mock, 'start')
+  const stops = t.mock.method(ui.mock, 'stop')
+  await advance(8000)
+  assert.deepEqual(state.rows.value, [])
+  assert.equal(state.active.value.id, task.id)
+  Object.assign(state.draft.value, { name: '新任务' })
+  await state.start(false)
+  assert.equal(starts.mock.callCount(), 0)
+  assert.equal(stops.mock.callCount(), 0)
+  assert.equal(pages.mock.callCount(), 0)
+  t.mock.timers.setTime(before + 1000)
+  await state.refresh()
+  assert.equal(state.canPreview.value, true)
+  assert.equal(state.rows.value[0].seq, 3)
+  assert.equal(pages.mock.callCount(), 1)
+})

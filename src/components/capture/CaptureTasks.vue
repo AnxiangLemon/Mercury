@@ -58,6 +58,7 @@
                 <strong v-if="selected.expiresAt">剩余 {{ timeLeft(selected) }}</strong>
                 <span>{{ selected.cleanupSeconds ? '结束后保留摘要 ' + selected.cleanupSeconds + ' 秒' : '结束后立即清理' }}</span>
               </template>
+              <span v-else-if="selected.awaitingStatus">已停止，正在确认摘要保留时间。</span>
               <strong v-else-if="selected.cleanupAt">{{ timeLeft(selected) }} 后清理摘要</strong>
               <span v-else-if="selected.phase === 'finished'">仅保留摘要。</span>
               <span v-else>正在结束任务…</span>
@@ -92,6 +93,7 @@
                   :disabled="previewBusy || !!action || !!listError" @click="showPreview(row)">预览正文</el-button>
               </div>
             </div>
+            <p v-else-if="!canReadPage" class="empty-rows">等待确认任务状态，已清空本地摘要。</p>
             <p v-else class="empty-rows">{{ pageBusy ? '正在读取摘要…' : '暂无会话摘要' }}</p>
             <div v-if="cursors.length > 1 || nextBefore" class="task-bar paging">
               <span>第 {{ cursors.length }} 页</span>
@@ -147,7 +149,7 @@ const props = defineProps({ trusted: Boolean })
 const {
   open, tasks, draft, selected, active, rows, cursors, nextBefore, preview, previewBusy, pageBusy,
   action, notice, listError, setVisible, setOpen, refresh, select, loadPage, hidePreview, showPreview,
-  start, stop, remove, now, canPreview, cleared, opening,
+  start, stop, remove, now, canPreview, canReadPage, cleared, opening,
 } = useCaptureTasks()
 
 onMounted(() => setVisible(true))
