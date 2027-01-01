@@ -1,6 +1,20 @@
 <template>
   <div class="sniff-proxy">
-    <HistoryControls />
+    <HistoryControls>
+      <el-button size="small" class="sniff-compare-toggle" :aria-pressed="compareMode" @click="toggleComparison">
+        {{ compareMode ? '退出对比' : '会话对比' }}
+      </el-button>
+    </HistoryControls>
+    <div v-if="compareMode" class="sniff-compare-hint" role="status">
+      <span v-if="!baseline">点击列表首列的“设基准”，再选择另一条会话对比。</span>
+      <template v-else>
+        <strong>基准 #{{ baseline.number }}</strong>
+        <span>{{ compareTarget ? '对照 #' + compareTarget.number : '点击其他会话的“对比”，可跨页选择。' }}</span>
+        <el-button text size="small" @click="resetBaseline">更换基准</el-button>
+        <el-button v-if="compareTarget && !comparison" text size="small" @click="closeComparison">取消读取</el-button>
+      </template>
+    </div>
+    <SniffCompareDialog v-if="comparison" :comparison="comparison" @swap="swapBaseline" @close="closeComparison" />
     <!-- 主区域：上列表 + 下详情（Reqable 上下布局） -->
     <div ref="mainRef" class="sniff-main">
       <div class="sniff-top-row" :class="{ 'list-full': !detailVisible }">
@@ -430,6 +444,8 @@ import { ref, watch, computed, h, nextTick, onMounted, onUnmounted, onActivated,
 import { Close, CopyDocument, Connection, Grid } from '@element-plus/icons-vue';
 import { historyHost, historyLoading } from '@/composables/useSniffSessions';
 import { useCaptureProxy } from '@/composables/useCaptureProxy';
+import { useSniffCompare } from '@/composables/sniff/useSniffCompare';
+import SniffCompareDialog from './SniffCompareDialog.vue';
 import HistoryControls from '../HistoryControls.vue';
 import DetailRows from './DetailRows.vue';
 import HttpDissectSidePanel from './HttpDissectSidePanel.vue';
@@ -459,6 +475,9 @@ const emit = defineEmits([
 const tableRef = ref(null);
 const mainRef = ref(null);
 const contextMenuRef = ref(null);
+const { compareMode, baseline, compareTarget, comparison, pickComparison, swapBaseline,
+  closeComparison, resetBaseline, toggleComparison } = useSniffCompare();
+watch(() => props.active, active => { if (!active) closeComparison(); });
 
 const localActiveFilter = ref('all');
 const localSearchText = ref('');
@@ -709,10 +728,25 @@ function statusCell(rowData) {
 function getTableColumns(width) {
   const tableWidth = Math.max(560, width - PROXY_TABLE_SCROLLBAR);
   // 固定列：ID / 图标 / 状态 / 方式 / 时间 / 耗时 / 大小；其余给 URL
-  const fixedWidth = 52 + 40 + 56 + 68 + 88 + 70 + 84;
+  const fixedWidth = 52 + 40 + 56 + 68 + 88 + 70 + 84 + (compareMode.value ? 68 : 0);
   const urlWidth = Math.max(160, tableWidth - fixedWidth);
 
   return [
+    ...(compareMode.value ? [{
+      key: 'compare',
+      title: '对比',
+      width: 68,
+      cellRenderer: ({ rowData }) => {
+        const chosen = baseline.value?.id === rowData.id;
+        const label = chosen ? '取消' : baseline.value ? '对比' : '设基准';
+        const number = sessionNo(rowData);
+        return h('button', {
+          type: 'button', class: 'sniff-compare-pick', disabled: !!compareTarget.value,
+          'aria-label': (chosen ? '取消基准' : label) + ' #' + number,
+          onClick: event => { event.stopPropagation(); pickComparison(rowData, number); },
+        }, label);
+      },
+    }] : []),
     {
       key: 'seq',
       title: 'ID',
@@ -908,11 +942,14 @@ defineExpose({
 
 // 初次挂载也会触发 onActivated，首次历史只加载一次。
 let pageGeneration = 0;
+function handleProxyKeydown(event) {
+  if (!comparison.value && !event.target?.closest?.('.request-compare')) onGlobalKeydown(event);
+}
 onMounted(async () => {
   const generation = pageGeneration;
   requestAnimationFrame(initSideDetailWidth);
   window.addEventListener('resize', initSideDetailWidth);
-  window.addEventListener('keydown', onGlobalKeydown);
+  window.addEventListener('keydown', handleProxyKeydown);
   await initSniffView(() => generation === pageGeneration);
 });
 
@@ -924,6 +961,7 @@ onActivated(async () => {
 
 onDeactivated(() => {
   pageGeneration++;
+  closeComparison();
   stopAutoRefresh();
 });
 
@@ -931,12 +969,37 @@ onUnmounted(() => {
   pageGeneration++;
   stopAutoRefresh();
   window.removeEventListener('resize', initSideDetailWidth);
-  window.removeEventListener('keydown', onGlobalKeydown);
+  window.removeEventListener('keydown', handleProxyKeydown);
   onResizeEnd();
 });
 </script>
 
 <style>
+.sniff-compare-hint {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: center;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--primary-text-color);
+  background: var(--primary-muted-bg);
+}
+
+.sniff-compare-pick {
+  padding: 2px 5px;
+  color: var(--primary-text-color);
+  background: var(--primary-muted-bg);
+  border: 1px solid var(--primary-muted-border);
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.sniff-compare-pick:hover { background: var(--primary-muted-bg-strong); }
+.sniff-compare-pick:disabled { opacity: 0.55; cursor: wait; }
+
 .diagnose-message-box .el-message-box__message,
 .sniff-start-guide .el-message-box__message {
   white-space: pre-line;

@@ -4,8 +4,9 @@
     <div v-if="pair.length===2" class="comparison-content">
       <div class="compare-records">
         <div v-for="(row,index) in pair" :key="row.id">
-          <small>{{ index?'对照':'基准' }} · {{ row.at ? new Date(row.at).toLocaleString('zh-CN',{hour12:false}) : '时间未知' }}</small>
+          <small>{{ index?'对照':'基准' }}{{ capture && row.seq ? ' #' + row.seq : '' }} · {{ row.at ? new Date(row.at).toLocaleString('zh-CN',{hour12:false}) : '时间未知' }}</small>
           <b>{{ row.method }} · {{ row.status || '无状态码' }} {{ row.protocol }}</b>
+          <small v-if="capture && row.streaming">流式会话 · 读取时的快照</small>
           <span>{{ row.url || '无有效 URL' }}</span>
         </div>
       </div>
@@ -23,9 +24,10 @@
         </tbody>
       </table>
       <p>变化为对照值减去基准值。缺失的测量用“—”表示。各阶段可能重叠，不能直接相加。</p>
+      <slot :reverse="reverse" />
     </div>
     <template #footer>
-      <el-button @click="reverse=!reverse">交换基准</el-button>
+      <el-button @click="swap">交换基准</el-button>
       <el-button type="primary" @click="open=false">关闭</el-button>
     </template>
   </el-dialog>
@@ -35,15 +37,22 @@ import { computed, ref, watch } from 'vue'
 import { compareMetrics } from '@/utils/traffic'
 import { quantity } from '@/utils/diagnostics'
 const props=defineProps({
-  rows:{type: /** @type {import('vue').PropType<Array<ReturnType<typeof import('@/utils/traffic').record>>>} */ (Array), required:true},
+  rows:{type: /** @type {import('vue').PropType<Array<ReturnType<typeof import('@/utils/traffic').record> & {seq?:number,streaming?:boolean}>>} */ (Array), required:true},
   archive:Boolean,
+  capture:Boolean,
+  totalBytes:Boolean,
 })
+const emit=defineEmits(['swap'])
 const open=defineModel({type:Boolean, required:true})
 const reverse=ref(false)
 const pair=computed(()=>reverse.value ? [...props.rows].reverse() : props.rows)
-const metrics=computed(()=>pair.value.length===2 ? compareMetrics(pair.value[0],pair.value[1],props.archive) : [])
+const metrics=computed(()=>pair.value.length===2 ? compareMetrics(pair.value[0],pair.value[1],props.archive,props) : [])
 watch(open,v=>{ if(v) reverse.value=false })
 watch(pair,rows=>{ if(rows.length!==2) open.value=false })
+function swap() {
+  reverse.value=!reverse.value
+  emit('swap')
+}
 function display(n,unit,delta=false) {
   if (n==null) return '—'
   return (delta && n>0 ? '+' : '') + quantity(n) + ' ' + unit

@@ -81,7 +81,7 @@ export function statistics(rows) {
 }
 
 
-export function compareMetrics(first, second, archive = false) {
+export function compareMetrics(first, second, archive = false, { capture = false, totalBytes = false } = {}) {
   const measured = n => Number.isFinite(n) && n >= 0 ? n : null
   const row = (key, name, unit, a, b) => ({
     key, name, unit, a, b,
@@ -93,6 +93,10 @@ export function compareMetrics(first, second, archive = false) {
     if (a == null && b == null) continue
     result.push(row(key, key === 'blocked' && archive ? '排队' : label, 'ms', a, b))
   }
-  result.push(row('bytes', '响应大小', 'B', measured(first.bytes), measured(second.bytes)))
+  if (capture) {
+    result.push(row('requestBytes', '请求大小', 'B', measured(first.requestBytes), measured(second.requestBytes)))
+    result.push(row('responseBytes', '响应大小', 'B', measured(first.responseBytes), measured(second.responseBytes)))
+  }
+  result.push(row('bytes', capture || totalBytes ? '收发合计' : '响应大小', 'B', measured(first.bytes), measured(second.bytes)))
   return result
 }

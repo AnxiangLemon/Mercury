@@ -12,6 +12,7 @@
     <span v-if="historyLoading" role="status">读取中…</span>
     <span v-if="historyError" role="alert" class="history-error" :title="historyError">恢复失败，历史写入已暂停</span>
     <el-button size="small" text class="history-policy" :disabled="!!historyError" @click="showPolicy">保留设置</el-button>
+    <slot />
     <el-dialog v-model="open" title="会话保留设置" width="420px" append-to-body>
       <el-switch v-model="automatic" active-text="自动清理较早的历史会话" />
       <p v-if="automatic">最多保留 <el-input-number v-model="limit" :min="1" :max="49999" :precision="0" size="small" /> 条</p>
@@ -83,7 +84,7 @@ async function savePolicy() {
 }
 </script>
 <style scoped>
-.history-row { display: flex; flex: 0 0 auto; height: 32px; align-items: center; gap: 8px; padding: 0 10px; border-bottom: 1px solid var(--border-color); font-size: 12px; color: var(--secondary-text); }
+.history-row { display: flex; flex: 0 0 auto; flex-wrap: wrap; min-height: 32px; align-items: center; gap: 4px 8px; padding: 3px 10px; border-bottom: 1px solid var(--border-color); font-size: 12px; color: var(--secondary-text); }
 .history-error { color: var(--el-color-danger); }
 .history-loaded { font-variant-numeric: tabular-nums; }
 .history-host { width: 184px; }
