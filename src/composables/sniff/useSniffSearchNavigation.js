@@ -169,21 +169,25 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
   async function returnToSearch() {
     const saved = previous
     if (!saved) return
-    const restoreHost = historyHost.value !== saved.host
+    const returning = ++generation
+    const current = () => returning === generation
+    if (historyHost.value !== saved.host) {
+      const restore = loadSniffSessionsFromBackend({ host: saved.host, ...saved.range, current })
+      const snapshot = snapshotGeneration()
+      const restored = await restore
+      if (!current() || snapshot !== snapshotGeneration()) return false
+      // 读取失败只会发出提示。保留原定位和返回入口，避免界面显示尚未生效的筛选。
+      if (!restored) {
+        if (historyControls?.value) historyControls.value.host = historyHost.value
+        error.value = '恢复原域名筛选失败，请再次点击“返回搜索结果”重试'
+        return false
+      }
+    }
     if (target.value?.id === selectedId.value) proxy.closeDetail()
     dismissSearch()
-    const returning = generation
-    const current = () => returning === generation
     activeFilter.value = saved.filter
     searchText.value = saved.text
     proxy.followTail.value = saved.follow
-    if (restoreHost) {
-      const restore = loadSniffSessionsFromBackend({ host: saved.host, ...saved.range, current })
-      const snapshot = snapshotGeneration()
-      await restore
-      if (snapshot !== snapshotGeneration()) return false
-    }
-    if (!current()) return false
     if (historyControls?.value && saved.draft != null) historyControls.value.host = saved.draft
     return true
   }

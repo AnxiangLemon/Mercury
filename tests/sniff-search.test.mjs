@@ -11,7 +11,7 @@ const ui = await loadModule([
   'composables/sniff/useSniffProxyControl.js': "import {ref} from 'vue'; export const useSniffProxyControl = () => ({isRunning:ref(false)})",
   'composables/sniff/useSniffSideResize.js': 'export const useSniffSideResize = () => ({ initSideDetailWidth() {} })',
   'composables/sniff/useSniffActions.js': 'export const useSniffActions = () => ({})',
-  'utils/notification.js': 'export const toastError = message => { throw Error(message) }',
+  'utils/notification.js': "import { mock } from '@/desktop/api'; export const toastError = message => mock.toasts.push(message)",
   'desktop/api.js': [
     "export {ref, effectScope, nextTick} from 'vue'",
     'export const mock = {}',
@@ -38,6 +38,7 @@ async function setup(t, rows = [row('a')], host = '') {
   globalThis.requestAnimationFrame = cb => cb()
   ui.clearSniffSessions()
   const reads = []
+  mock.toasts = []
   mock.page = () => ({ items: rows, revision: 1, hasMore: false })
   mock.summary = id => row(id)
   mock.detail = id => rows.find(r => r.id === id)
@@ -438,4 +439,37 @@ test('较新的历史查询取代跨域恢复时，不覆盖新域名草稿或�
   assert.equal(ui.historyHost.value, 'new.test')
   assert.equal(p.historyControls.value.host, 'new.test')
   assert.equal(ui.sniffSessions.value.length, 0)
+})
+
+test('跨域恢复失败保留实际生效域名和可重试入口，成功后才还原草稿和筛选', async t => {
+  const a = row('a', 11)
+  const b = { ...row('b', 12), host: 'b.test' }
+  const p = await setup(t, [a], 'a.test')
+  p.historyControls.value.host = '尚未提交'
+  let fail = true
+  mock.page = async (_before, _size, host) => {
+    if (host && fail) throw Error('暂时无法读取')
+    return { items: host ? [a] : [a, b], hasMore: false }
+  }
+  mock.detail = () => ({ ...b })
+  await p.openSearchMatch(hit('b', 'url', '', 'https'))
+  assert.equal(await p.returnToSearch(), false)
+  assert.match(mock.toasts[0], /暂时无法读取/)
+  assert.equal(ui.historyHost.value, '')
+  assert.equal(p.historyControls.value.host, '')
+  assert.deepEqual(p.displaySessions.value.map(item => item.id), ['a', 'b'])
+  assert.equal(p.activeFilter.value, 'all')
+  assert.equal(p.searchText.value, '')
+  assert.equal(p.followTail.value, false)
+  assert.equal(p.searchTarget.value?.id, 'b')
+  assert.match(p.searchPosition.value.message, /重试/)
+  fail = false
+  assert.equal(await p.returnToSearch(), true)
+  assert.equal(ui.historyHost.value, 'a.test')
+  assert.equal(p.historyControls.value.host, '尚未提交')
+  assert.deepEqual(ui.sniffSessions.value.map(item => item.id), ['a'])
+  assert.equal(p.activeFilter.value, 'error')
+  assert.equal(p.searchText.value, '原筛选')
+  assert.equal(p.followTail.value, true)
+  assert.equal(p.searchTarget.value, null)
 })
