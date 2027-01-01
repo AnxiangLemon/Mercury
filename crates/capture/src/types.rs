@@ -174,7 +174,36 @@ pub struct SseStats {
     pub max_gap_event: Option<u64>,
     pub max_gap_at_ms: Option<u64>,
     /// Only the most recent completed events. Counts and extrema cover the full stream.
+    #[serde(deserialize_with = "read_sse_timeline")]
     pub timeline: VecDeque<u64>,
+}
+
+// Apply the live ring limit as each timestamp is decoded. A large imported
+// history must not temporarily allocate all older offsets for every session.
+fn read_sse_timeline<'de, D: serde::Deserializer<'de>>(de: D) -> Result<VecDeque<u64>, D::Error> {
+    struct Timeline;
+    impl<'de> serde::de::Visitor<'de> for Timeline {
+        type Value = VecDeque<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of SSE reception offsets")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut times = VecDeque::new();
+            while let Some(ms) = seq.next_element()? {
+                if times.len() == SSE_TIMELINE_LIMIT {
+                    times.pop_front();
+                }
+                times.push_back(ms);
+            }
+            Ok(times)
+        }
+    }
+    de.deserialize_seq(Timeline)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

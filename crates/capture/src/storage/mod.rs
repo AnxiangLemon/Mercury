@@ -1870,19 +1870,9 @@ impl CaptureStore {
 
     fn restore_persisted_session(
         &self,
-        mut ps: PersistedSession,
+        ps: PersistedSession,
         source: SessionSource,
     ) -> Result<CaptureRequest, String> {
-        if let Some(stats) = ps.sse_stats.as_mut() {
-            let excess = stats
-                .timeline
-                .len()
-                .saturating_sub(crate::types::SSE_TIMELINE_LIMIT);
-            if excess > 0 {
-                stats.timeline.drain(..excess);
-                stats.timeline.shrink_to_fit();
-            }
-        }
         if source == SessionSource::Snapshot
             && (ps.request_body_on_disk
                 || ps.response_body_on_disk

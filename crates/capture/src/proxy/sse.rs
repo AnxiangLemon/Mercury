@@ -110,6 +110,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn imported_timeline_keeps_only_the_latest_offsets_during_deserialization() {
+        let n = SSE_TIMELINE_LIMIT * 3;
+        let input = serde_json::json!({"eventCount": n, "timeline": (0..n).collect::<Vec<_>>()});
+        let stats: SseStats = serde_json::from_slice(&serde_json::to_vec(&input).unwrap()).unwrap();
+        assert_eq!(stats.timeline.len(), SSE_TIMELINE_LIMIT);
+        assert_eq!(stats.event_count, n as u64);
+        assert_eq!(
+            stats.timeline.front(),
+            Some(&((n - SSE_TIMELINE_LIMIT) as u64))
+        );
+        assert_eq!(stats.timeline.back(), Some(&((n - 1) as u64)));
+        let old: SseStats = serde_json::from_str("{}").unwrap();
+        assert!(old.timeline.is_empty());
+    }
+
+    #[test]
     fn split_utf8_crlf_heartbeats_and_multiline_events() {
         let mut observer = Observer::new(Box::default());
         observer.push(b"", 0);
