@@ -82,14 +82,13 @@ let loadSeq = 0;
 export function snapshotGeneration() { return loadSeq; }
 /** 当前有效快照的序号；非 0 表示有加载在途，增量先入队等快照落地后重放 */
 let activeLoadSeq = 0;
-// 自动校准只重读开始时的范围。定位应等它落地再补入旧行，切换视图或清空则取消旧定位。
+// 补入单行前等待有效的历史快照。新的手动视图或清空会作废旧定位。
 let viewSeq = 0;
-let refreshing = null;
-let finishRefresh = null;
+let pendingSnapshot = null;
 
-function endRefresh() {
-  finishRefresh?.();
-  refreshing = finishRefresh = null;
+function releaseSnapshot() {
+  pendingSnapshot?.resume?.();
+  pendingSnapshot = null;
 }
 
 let pendingOps = [];
@@ -149,13 +148,10 @@ export async function loadSniffSessionsFromBackend({
   const sameHost = hostKey(selectedHost) === hostKey(historyHost.value);
   // 停机快照包含此前所有增量。先合并在途旧快照排队的操作，避免回放时覆盖终态。
   const settling = (preserveRange || reconcile) && !earlier && sameHost;
-  if (settling) {
-    refreshing ??= new Promise(resolve => { finishRefresh = () => resolve(undefined); });
-    flushPendingOps();
-  } else {
-    viewSeq = seq;
-    endRefresh();
-  }
+  releaseSnapshot();
+  pendingSnapshot = { current, ready: null, resume: null };
+  if (settling) flushPendingOps();
+  else viewSeq = seq;
   // 尾批可能带来新会话。保留旧分页边界，不能只按行数回读而挤掉最早的会话。
   const range = settling ? loadedSniffRange() : { minSeq, extra };
   const floor = earlier ? 0 : range.minSeq;
@@ -218,25 +214,31 @@ export async function loadSniffSessionsFromBackend({
   } finally {
     if (seq === loadSeq) {
       activeLoadSeq = 0;
+      releaseSnapshot();
       flushPendingOps();
-      historyLoading.value = false;
-      endRefresh();
+      if (seq === loadSeq) historyLoading.value = false;
     }
   }
 }
 
 export async function ensureSniffSessionVisible(id, current = () => true, targetHost = '') {
-  if (!current()) return;
-  // 同域的旧会话可以单独补入当前页，保留已加载的历史和翻页游标。
-  const changeHost = !sniffSessionIndex.has(id) && historyHost.value && hostKey(targetHost) !== hostKey(historyHost.value);
-  if (changeHost && !(await loadSniffSessionsFromBackend({ host: '', current }))) return;
-  const view = viewSeq;
+  let view = viewSeq;
   while (current() && view === viewSeq) {
-    if (refreshing) {
-      await refreshing;
+    const pending = pendingSnapshot;
+    // 已取消的跨域搜索不会落地，不能挡住下一次定位。
+    if (pending?.current()) {
+      pending.ready ??= new Promise(resolve => { pending.resume = resolve; });
+      await pending.ready;
       continue;
     }
-    if (sniffSessionIndex.has(id)) return;
+    if (sniffSessionIndex.has(id)) return true;
+    // 以落地后的域名为准。同域的旧会话单独补入当前页，不改变翻页游标。
+    if (historyHost.value && hostKey(targetHost) !== hostKey(historyHost.value)) {
+      const loading = loadSniffSessionsFromBackend({ host: '', current });
+      view = viewSeq;
+      if (!(await loading)) return;
+      continue;
+    }
     const seq = loadSeq;
     try {
       const row = await GoApp.GetCaptureSummary(id);
@@ -252,7 +254,7 @@ export async function ensureSniffSessionVisible(id, current = () => true, target
       if (seq !== loadSeq) continue;
       if (current()) toastError(e?.message || String(e));
     }
-    return;
+    return sniffSessionIndex.has(id);
   }
 }
 
@@ -290,7 +292,7 @@ export function clearSniffSessions() {
   // 作废在途快照与增量队列，防止清空后又被旧加载结果填回来。
   loadSeq += 1;
   viewSeq = loadSeq;
-  endRefresh();
+  releaseSnapshot();
   activeLoadSeq = 0;
   pendingOps = [];
   pendingBatch = null;

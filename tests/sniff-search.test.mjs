@@ -439,6 +439,54 @@ async function pagedSearch(t, total) {
   return { p, paging }
 }
 
+test('工作区定位遇到更早发起的域名查询时，待查询完成后再决定是否跨域', async t => {
+  const p = await setup(t, [row('local1', 1), row('local2', 2)])
+  p.activeFilter.value = 'all'
+  p.searchText.value = 'a.test'
+  const delayed = Promise.withResolvers()
+  const requests = []
+  mock.page = (_before, _size, host) => {
+    requests.push(host)
+    return host ? delayed.promise : {
+      items: Array.from({ length: 500 }, (_, i) => row('local' + (501 - i), 501 - i)),
+      hasMore: true, nextBefore: 2,
+    }
+  }
+  const pending = ui.loadSniffSessionsFromBackend({ host: 'b.test' })
+  const reveal = p.revealSession('local1', undefined, 'a.test')
+  await settle()
+  delayed.resolve({ items: [{ ...row('other', 3), host: 'b.test' }], hasMore: false })
+  await pending
+  assert.equal((await reveal)?.seq, 1)
+  assert.deepEqual(mock.toasts, [])
+  assert.equal(ui.loadedSniffSession('local1')?.seq, 1)
+  assert.deepEqual(requests, ['b.test', ''])
+  assert.equal(ui.historyHost.value, '')
+  assert.equal(p.searchText.value, 'a.test')
+  assert.equal(ui.historyLoading.value, false)
+})
+
+test('定位等待手动查询期间若用户改查另一个域名，不再回退到旧的定位目标', async t => {
+  const p = await setup(t, [row('local1')])
+  p.activeFilter.value = 'all'
+  p.searchText.value = ''
+  const delayed = Promise.withResolvers()
+  const newer = Promise.withResolvers()
+  mock.page = (_before, _size, host) => host === 'b.test' ? delayed.promise : newer.promise
+  const pending = ui.loadSniffSessionsFromBackend({ host: 'b.test' })
+  const reveal = p.revealSession('local1', undefined, 'a.test')
+  await settle()
+  const latest = ui.loadSniffSessionsFromBackend({ host: 'c.test' })
+  await settle()
+  newer.resolve({ items: [{ ...row('other', 3), host: 'c.test' }], hasMore: false })
+  await latest
+  delayed.resolve({ items: [], hasMore: false })
+  await pending
+  assert.equal(await reveal, undefined)
+  assert.equal(ui.historyHost.value, 'c.test')
+  assert.equal(ui.loadedSniffSession('local1'), undefined)
+})
+
 test('工作区跳转和历史校准重叠时不把单独补入的旧会话当成已删除', async t => {
   const { p } = await pagedSearch(t, 1000)
   p.activeFilter.value = 'all'

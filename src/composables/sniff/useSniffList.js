@@ -214,8 +214,8 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
   const revealSession = async (id, current = () => true, targetHost = '') => {
     if (!current()) return;
     followTail.value = false;
-    await ensureSniffSessionVisible(id, current, targetHost);
-    if (!current()) return;
+    const located = await ensureSniffSessionVisible(id, current, targetHost);
+    if (!located || !current()) return;
     effectiveSearch.value = String(unref(searchText) || '');
     recomputeDisplaySessions();
     await nextTick();
