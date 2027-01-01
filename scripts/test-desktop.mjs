@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, request } from 'node:http'
 import { createServer as createH2Server } from 'node:http2'
 import { createServer as portServer } from 'node:net'
 import { resolve, join } from 'node:path'
@@ -91,12 +91,17 @@ const waitForTransitions = selector => page.waitForFunction(selector => {
   )
 }, selector, {timeout:7000})
 
-async function start() {
+async function freeLoopbackPort() {
   const pick = portServer().listen(0,'127.0.0.1')
   await once(pick,'listening')
   const port = pick.address().port
   pick.close()
   await once(pick,'close')
+  return port
+}
+
+async function start() {
+  const port = await freeLoopbackPort()
   const env = {
     ...process.env, MERCURY_RUST_DATA_DIR: dir, WEBVIEW2_USER_DATA_FOLDER:join(run,'webview'),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+' --remote-debugging-address=127.0.0.1',
@@ -153,8 +158,97 @@ async function close() {
   child = null
 }
 
-// Only the isolated app's own data directory is used. Do not start a system
-// proxy, redirect driver or live adapter to exercise Sniff in the WebView.
+// Both ends are local fixtures. Never enable the system proxy, driver or adapter.
+async function checkCaptureTasks() {
+  const dialog = page.locator('.capture-tasks-dialog')
+  const click = name => dialog.getByRole('button',{name,exact:true}).click()
+  const startTask = async (name,seconds,retention) => {
+    const port = await freeLoopbackPort()
+    for (const [label,value] of [['任务名称',name],['监听端口',port],['精确域名','127.0.0.1'],
+      ['限时秒数',seconds],['清理秒数',retention]]) {
+      await dialog.getByRole('textbox',{name:label,exact:true}).fill(String(value))
+    }
+    assert.equal(await dialog.getByRole('checkbox').isChecked(),false)
+    await click('开始任务')
+    await dialog.locator('.task-stats .live').waitFor()
+    assert.equal(await dialog.locator('code').innerText(),'127.0.0.1:'+port)
+    return port
+  }
+  await button('临时任务').click()
+  const port = await startTask('本机回环',60,60)
+  const url = 'http://'+addr+'/task'
+  const post = request({
+    hostname:'127.0.0.1', port, method:'POST', path:url+'?private-marker=1',
+    headers:{host:addr,'content-type':'text/plain'}, agent:false, signal:AbortSignal.timeout(5000),
+  })
+  post.end('task-body-marker')
+  const [response] = await once(post,'response')
+  response.resume()
+  await once(response,'end')
+  assert.equal(response.statusCode,200)
+  await dialog.getByText(url,{exact:true}).waitFor()
+  assert.doesNotMatch(await dialog.innerText(),/private-marker|task-body-marker|Mercury desktop integration/)
+  await click('预览正文')
+  await dialog.locator('.task-preview').waitFor()
+  assert.deepEqual(await dialog.locator('.task-preview pre').allTextContents(),
+    ['task-body-marker',JSON.stringify({sample:'Mercury desktop integration'})])
+  const [task] = await invoke('ListCaptureTasks')
+  const rows = async () => (await invoke('GetCaptureTaskPage',task.id,0,10)).items
+  const live = await rows()
+  assert.equal(live.length,1)
+  assert.equal(live[0].method,'POST')
+  await click('停止任务')
+  await dialog.getByText('手动停止',{exact:true}).waitFor()
+  await dialog.locator('.task-url').waitFor()
+  assert.equal(await dialog.locator('.task-preview').count(),0)
+  assert.equal(await dialog.getByRole('button',{name:'预览正文'}).count(),0)
+  assert.deepEqual(await rows(),live)
+  assert.doesNotMatch(JSON.stringify(live),/private-marker|task-body-marker|Mercury desktop integration|BodyB64|headers/)
+  await assert.rejects(invoke('GetCaptureTaskPreview',task.id,live[0].id))
+  await click('删除任务')
+  await page.locator('.el-message-box:visible').getByRole('button',{name:'删除',exact:true}).click()
+  await dialog.locator('.task-form').waitFor()
+  await assert.rejects(rows())
+  await startTask('关闭后到期',3,0)
+  await click('关闭')
+  await dialog.waitFor({state:'hidden'})
+  assert.equal((await invoke('ListCaptureTasks'))[0]?.phase,'running')
+  await button('停止临时任务').waitFor({state:'hidden'})
+  assert.deepEqual(await invoke('ListCaptureTasks'),[])
+  assert.equal((await invoke('GetCaptureStatus')).running,false)
+}
+
+async function checkSniffWorkspace(http) {
+  const workspace = page.locator('.sniff-workspaces')
+  const click = name => workspace.getByRole('button',{name,exact:true}).click()
+  const prompt = page.locator('.el-message-box:visible')
+  await button('会话工作区').click()
+  await click('新建工作区')
+  await prompt.getByRole('textbox').fill('本机回归')
+  await prompt.getByRole('button',{name:'确定',exact:true}).click()
+  await click('加入会话 #1')
+  await workspace.getByText('显示 1 / 1 条',{exact:true}).waitFor()
+  assert.equal(await workspace.locator('.address').innerText(),'https://'+http.host+http.path)
+  await click('加入已加载的筛选结果（3 条）')
+  await workspace.getByText('显示 3 / 3 条',{exact:true}).waitFor()
+  await workspace.getByRole('textbox',{name:'搜索工作区摘要'}).fill('POST')
+  await workspace.getByText('显示 1 / 3 条',{exact:true}).waitFor()
+  assert.equal(await workspace.locator('.identity b').innerText(),'#1')
+  await click('导出脱敏 HAR（1 条）')
+  const har = page.locator('.sniff-har-dialog')
+  await har.getByText('仅导出指定的 1 条会话。',{exact:true}).waitFor()
+  await har.getByText('脱敏预览',{exact:true}).waitFor()
+  assert.equal(await har.getByRole('radiogroup').count(),0)
+  assert.doesNotMatch(await har.innerText(),/private-marker|body\.example|preview|offline-http|gzip/)
+  await har.getByRole('button',{name:'取消',exact:true}).click()
+  await har.waitFor({state:'hidden'})
+  await click('删除工作区')
+  await prompt.getByRole('button',{name:'删除',exact:true}).click()
+  await workspace.getByText('将相关会话整理到同一个工作区',{exact:true}).waitFor()
+  await page.keyboard.press('Escape')
+  await workspace.waitFor({state:'hidden'})
+}
+
 async function checkSniffHistory() {
   const timestamp = '2026-01-01T00:00:00Z'
   const timings = {blocked:2,dns:1,connect:2,ssl:1,send:4,wait:27,receive:15}
@@ -264,8 +358,28 @@ async function checkSniffHistory() {
     if (redacted) assert.ok(!data.includes(http.host) && !data.includes('/preview'))
     else assert.ok(entry.request._truncated && entry.response.content._decodeFailed)
   }
+  const selectedHar = join(run,'selected.har')
+  const exportSelection = keys => invoke('ExportRedactedSniffHARSelectionToPath',keys,selectedHar)
+  const keys = [socket,http].map(({id,seq,timestamp})=>({id,seq,timestamp}))
+  await exportSelection(keys)
+  const redacted = await readFile(selectedHar,'utf8')
+  const entries = JSON.parse(redacted).log.entries
+  assert.deepEqual(entries.map(row=>[row.request.url,row.response.status]),[
+    ['https://host-1.example.invalid/',200],['wss://host-2.example.invalid/',101],
+  ])
+  assert.doesNotMatch(redacted,/private-marker|offline-|gzip|lastword|wsMessages|ruleTrace|BodyB64/)
+  for (const {request,response} of entries) {
+    assert.deepEqual([request.headers,response.headers,request.cookies,response.cookies,request.queryString],[[],[],[],[],[]])
+    assert.equal(request.postData,undefined)
+    assert.equal(response.content.text,undefined)
+    assert.equal(response.content.mimeType,'application/octet-stream')
+  }
+  await assert.rejects(exportSelection([keys[1],{...keys[0],timestamp:'2000-01-01T00:00:00Z'}]))
+  assert.equal(await readFile(selectedHar,'utf8'),redacted)
   await nav('Sniff')
   const view = page.locator('.sniff-proxy')
+  await checkCaptureTasks()
+  assert.equal((await invoke('GetCaptureStatus')).revision,first.revision)
   const health = await invoke('GetCaptureHealth',8888)
   assert.equal(health.running,false)
   assert.equal(health.historyCount,3)
@@ -276,10 +390,24 @@ async function checkSniffHistory() {
   assert.equal(await panel.locator('.health-label').count(),11)
   await panel.getByRole('button',{name:'刷新',exact:true}).click()
   await panel.locator('[aria-busy="false"] .health-summary').waitFor()
+  await panel.getByRole('tab',{name:'性能与存储'}).click()
+  const monitor = panel.locator('.capture-monitor')
+  await monitor.getByText('监听已停止',{exact:true}).waitFor()
+  assert.deepEqual(await monitor.locator('.monitor-rates dd').allInnerTexts(),['—','—','—'])
+  assert.deepEqual(await monitor.locator('.monitor-counters dd').allInnerTexts(),['0','0','0','0','0'])
+  const metric = key => monitor.locator('[data-metric="'+key+'"] progress').evaluate(el=>el.value)
+  assert.equal(await metric('historyCount'),3)
+  assert.ok(await metric('storeBytes') > 0)
+  assert.equal(await metric('bodyBufferBytes'),0)
+  assert.equal(await metric('wsQueueBytes'),0)
+  assert.doesNotMatch(await monitor.innerText(),/private-marker|body\.example|offline-http|gzip/)
   await panel.getByRole('button',{name:'关闭',exact:true}).click()
   await panel.waitFor({state:'hidden'})
   assert.equal((await invoke('GetCaptureStatus')).running,false)
   await view.locator('.url-cell-text').filter({hasText:http.host}).first().click()
+  await checkSniffWorkspace(http)
+  assert.deepEqual(await invoke('GetCapturePage',0,20,''),first)
+  console.log('Sniff temporary tasks, workspaces, selected HAR and performance monitor OK')
   const tab = name => view.getByRole('tab',{name,exact:true})
   await tab('耗时').click()
   const timing = view.locator('.sniff-waterfall')
