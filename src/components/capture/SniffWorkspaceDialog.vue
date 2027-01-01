@@ -37,8 +37,8 @@
               <el-option label="已失效" value="expired" />
             </el-select>
             <el-button size="small" :loading="loading" @click="refresh()">刷新摘要</el-button>
-            <el-button v-if="onExportRedacted" size="small" :disabled="!exportKeys.length" @click="exportFiltered">
-              导出脱敏 HAR（{{ exportKeys.length }} 条）
+            <el-button v-if="onExportRedacted" size="small" :disabled="!exportCount" @click="exportFiltered">
+              {{ updating ? '正在核对摘要…' : '导出脱敏 HAR（' + exportCount + ' 条）' }}
             </el-button>
           </div>
           <p v-if="loading" class="empty" role="status">正在核对会话摘要… 已读取 {{ readCount }} 条</p>
@@ -48,7 +48,7 @@
               <span>显示 {{ filtered.length }} / {{ active.keys.length }} 条</span>
               <template v-if="expired.length">
                 <span class="warning">原会话已清理或替换</span>
-                <el-button link size="small" type="warning" @click="cleanExpired">清理全部失效引用（{{ expired.length }} 条）</el-button>
+                <el-button link size="small" type="warning" :disabled="updating" @click="cleanExpired">清理全部失效引用（{{ expired.length }} 条）</el-button>
               </template>
             </div>
             <div v-if="!pageRows.length" class="empty">
@@ -102,8 +102,8 @@ import { useSniffWorkspaces, workspacePageSize } from '@/composables/sniff/useSn
 defineProps({ onExportRedacted: Function })
 const emit = defineEmits(['locate', 'export-redacted'])
 const {
-  visible, available, groups, active, source, picked, loading, readCount, error, saveError, save,
-  expired, filtered, pageRows, exportKeys, open, close, select, refresh, create, nameError, rename, removeGroup, add, remove,
+  visible, available, groups, active, source, picked, loading, updating, readCount, error, saveError, save,
+  expired, filtered, pageRows, exportCount, exportKeys, open, close, select, refresh, create, nameError, rename, removeGroup, add, remove,
 } = useSniffWorkspaces()
 defineExpose({ open, close, visible })
 
@@ -172,7 +172,7 @@ async function cleanExpired() {
   try {
     await confirmDelete('将移出这个工作区中全部 ' + keys.length + ' 条失效引用，包括筛选未显示的项。', '清理失效引用', { confirmButtonText: '清理' })
   } catch { return }
-  if (visible.value) {
+  if (visible.value && !updating.value) {
     const stillExpired = new Set(expired.value)
     remove(keys.filter(key => stillExpired.has(key)))
   }

@@ -127,6 +127,7 @@ test('工作区跨页批量读摘要，搜索、页码和筛选相互独立，�
 })
 
 test('同 ID 替换或历史清理仅使旧引用失效，显式加入新会话后可单独清理旧引用', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const state = start(t, [group('保留', 1, 2, 3)])
   const replacement = { ...row(1), timestamp: '2026-02-02T09:00:00Z' }
   ui.mock.read = () => [replacement, { ...row(2), seq: 20 }, row(3)]
@@ -142,6 +143,8 @@ test('同 ID 替换或历史清理仅使旧引用失效，显式加入新会话�
   state.active.value.filter = 'all'
   assert.deepEqual(state.exportKeys.value, [state.picked.value, key(3)])
   ui.mock['sniff-history-pruned']({ data: ['id3'] })
+  assert.equal(state.exportCount.value, 0)
+  t.mock.timers.tick(250)
   assert.deepEqual(state.expired.value, [key(3)])
   ui.mock.read = () => []
   ui.clearSniffSessions()
@@ -206,4 +209,132 @@ test('偏好恢复时忽略残缺、重名与重复条目，写入失败可重�
   await state.save()
   assert.equal(state.saveError.value, false)
   assert.deepEqual(ui.mock.saved.sniffWorkspaces.groups, [group('two', 2)])
+})
+
+test('传输完成时仅合并更新工作区成员，异常与传输筛选按核实后的新摘要导出', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = start(t, [{ name: '大组', keys: Array.from({ length: 1003 }, (_, i) => key(i + 1)) }])
+  ui.applySniffBatch([{ ...row(1), revision: 1 }])
+  await state.open([])
+  state.active.value.filter = 'streaming'
+  assert.deepEqual(state.exportKeys.value, [key(1)])
+  const calls = []
+  const done = { ...row(1), streaming: false, statusCode: 503 }
+  ui.mock.read = keys => {
+    calls.push(keys)
+    return keys.map(item => item.seq === 1 ? done : row(item.seq))
+  }
+  ui.applySniffBatch([row(2000)])
+  t.mock.timers.tick(250)
+  assert.deepEqual(calls, [])
+  ui.applySniffBatch([{ ...done, revision: 2, url: done.url + '?secret', error: 'secret' }])
+  assert.equal(ui.loadedSniffSession('id1').statusCode, 503)
+  assert.deepEqual(state.exportKeys.value, [])
+  ui.applySniffBatch([{ ...done, revision: 3, url: done.url + '?secret' }, row(3)])
+  assert.deepEqual(calls, [])
+  t.mock.timers.tick(250)
+  await settle()
+  assert.deepEqual(calls, [[key(1), key(3)]])
+  assert.deepEqual(state.exportKeys.value, [])
+  state.active.value.filter = 'error'
+  state.active.value.query = '503'
+  assert.deepEqual(state.exportKeys.value, [key(1)])
+  assert.deepEqual(state.pageRows.value[0].row, done)
+})
+
+test('主列表重新校准时缺少的会话先核对原引用，未核实期间不可导出或清理', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = start(t, [group('校准', 1, 2)])
+  ui.applySniffBatch([row(1), row(2)])
+  await state.open([])
+  const calls = []
+  ui.mock.read = keys => {
+    calls.push(keys)
+    return [row(1)]
+  }
+  await ui.loadSniffSessionsFromBackend({ preserveRange: true, reconcile: true })
+  assert.equal(ui.historyDelta.value.reconcile, true)
+  assert.equal(ui.loadedSniffSession('id1'), undefined)
+  assert.deepEqual(state.exportKeys.value, [])
+  assert.deepEqual(state.expired.value, [])
+  t.mock.timers.tick(250)
+  await settle()
+  assert.deepEqual(calls, [[key(1), key(2)]])
+  assert.deepEqual(state.expired.value, [key(2)])
+  assert.deepEqual(state.exportKeys.value, [key(1)])
+  ui.historyDelta.value = { ids: new Set(['id2']), removed: true, reconcile: true }
+  assert.deepEqual(state.expired.value, [])
+  state.remove(state.expired.value)
+  assert.equal(state.active.value.keys.length, 2)
+  t.mock.timers.tick(250)
+  await settle()
+  assert.deepEqual(state.expired.value, [key(2)])
+})
+
+test('5 万条工作区连续淘汰 30 次只合并投影一次，不向后端逐条补读', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const keys = Array.from({ length: 50_000 }, (_, i) => key(i + 1))
+  const state = start(t, [{ name: '大组', keys }])
+  await state.open([])
+  state.active.value.query = 'example'
+  const displayed = state.filtered.value
+  assert.equal(state.exportCount.value, 50_000)
+  let reads = 0
+  ui.mock.read = () => { reads++; return [] }
+  for (let i = 1; i <= 30; i++) {
+    ui.mock['sniff-history-pruned']({ data: ['id' + i] })
+    assert.equal(state.exportCount.value, 0)
+    assert.equal(state.filtered.value, displayed)
+    assert.deepEqual(state.expired.value, [])
+    t.mock.timers.tick(3)
+  }
+  t.mock.timers.tick(100)
+  await settle()
+  assert.equal(reads, 0)
+  assert.equal(state.expired.value.length, 30)
+  assert.equal(state.exportCount.value, 49_970)
+  assert.equal(state.filtered.value.length, 49_970)
+})
+
+test('在途实时核对遇到新版本、切组、关闭、失败时不会发布旧摘要', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = start(t, [group('甲', 1), group('乙', 2)])
+  await state.open([])
+  let resolve
+  const tick = async () => { t.mock.timers.tick(150); await settle() }
+  ui.mock.read = () => new Promise(done => { resolve = done })
+  ui.applySniffBatch([{ ...row(1), revision: 2 }])
+  await tick()
+  ui.applySniffBatch([{ ...row(1), revision: 3 }])
+  resolve([{ ...row(1), statusCode: 502 }])
+  await settle()
+  assert.deepEqual(state.exportKeys.value, [])
+  assert.deepEqual(state.expired.value, [])
+  await tick()
+  resolve([{ ...row(1), statusCode: 503, streaming: false }])
+  await settle()
+  assert.equal(state.pageRows.value[0].row.statusCode, 503)
+  ui.applySniffBatch([{ ...row(1), revision: 4 }])
+  await tick()
+  ui.mock.read = () => [row(2)]
+  await state.select(state.groups.value[1])
+  resolve([row(1)])
+  await settle()
+  assert.deepEqual(state.exportKeys.value, [key(2)])
+  ui.mock.read = async () => { throw new Error('unavailable') }
+  ui.applySniffBatch([{ ...row(2), revision: 5 }])
+  await tick()
+  assert.ok(state.error.value)
+  assert.deepEqual(state.exportKeys.value, [])
+  assert.deepEqual(state.expired.value, [])
+  ui.mock.read = () => [row(2)]
+  await state.refresh()
+  ui.mock.read = () => new Promise(done => { resolve = done })
+  ui.applySniffBatch([{ ...row(2), revision: 6 }])
+  await tick()
+  state.close()
+  resolve([row(2)])
+  await tick()
+  assert.deepEqual(state.exportKeys.value, [])
+  assert.equal(state.updating.value, false)
 })

@@ -7,6 +7,7 @@ import { historyDelta, historyPageRevision, loadedSniffSession } from '../useSni
 
 const section = 'sniffWorkspaces'
 const batchSize = 500
+const updateInterval = 120
 export const workspacePageSize = 50
 
 function validKey(row) {
@@ -41,6 +42,7 @@ export function useSniffWorkspaces() {
   const picked = shallowRef(null)
   const summaries = shallowRef(null)
   const loading = ref(false)
+  const updating = ref(false)
   const readCount = ref(0)
   const error = ref('')
   const saveError = ref(false)
@@ -48,6 +50,19 @@ export function useSniffWorkspaces() {
   let initialized = false
   let pending = null
   let writeVersion = 0
+  let updateTimer = null
+  let updateRead = null
+  // id -> 待核对的会话引用。空数组表示已删除或被替换，不再发起查询。
+  const updates = new Map()
+  const members = computed(() => {
+    const byId = new Map()
+    for (const key of active.value?.keys || []) {
+      const keys = byId.get(key.id)
+      if (keys) keys.push(key)
+      else byId.set(key.id, [key])
+    }
+    return byId
+  })
 
   function nameError(value, current = null) {
     const name = typeof value === 'string' ? value.trim().normalize() : ''
@@ -80,12 +95,40 @@ export function useSniffWorkspaces() {
     }
   }
 
-  // Publish only a complete snapshot. During a failed or cancelled read nothing
-  // is eligible for cleanup or export, including entries from earlier batches.
+  async function readBatch(keys) {
+    const result = await GetCaptureWorkspaceSummaries(keys)
+    if (!Array.isArray(result)) throw new Error()
+    return new Map(result.map(row => [row.id, row]))
+  }
+
+  function cancelUpdates() {
+    clearTimeout(updateTimer)
+    updateTimer = null
+    updateRead = null
+    updating.value = false
+    updates.clear()
+  }
+
+  function readFailed() {
+    cancelUpdates()
+    summaries.value = null
+    error.value = '未能完整读取会话摘要。请检查历史记录后重试，工作区引用已保留。'
+  }
+
+  // 只在当前批次全部成功后发布。读取失败或取消时不允许导出或清理部分结果。
   async function refresh(added = null) {
-    const keys = added && summaries.value ? added : active.value?.keys || []
-    const next = added && summaries.value ? new Map(summaries.value) : new Map()
-    const request = { next, removed: new Set(), changed: new Set() }
+    // 手工加入时一并补读排队的变更，不能沿用失效前的快照。
+    const extending = added && summaries.value
+    const next = extending ? new Map(summaries.value) : new Map()
+    const keys = extending ? [...added] : active.value?.keys || []
+    if (extending) {
+      for (const [id, refs] of updates) {
+        next.delete(id)
+        for (const key of refs) keys.push(key)
+      }
+    }
+    cancelUpdates()
+    const request = { next, removed: new Set() }
     pending = request
     summaries.value = null
     error.value = ''
@@ -94,26 +137,22 @@ export function useSniffWorkspaces() {
     try {
       for (let i = 0; i < keys.length; i += batchSize) {
         const batch = keys.slice(i, i + batchSize)
-        request.changed.clear()
-        const result = await GetCaptureWorkspaceSummaries(batch)
+        const rows = await readBatch(batch)
         if (request !== pending) return
-        if (!Array.isArray(result)) throw new Error()
-        const rows = new Map(result.map(row => [row.id, row]))
         for (const key of batch) {
           const row = rows.get(key.id)
-          // 实时增量可能先于旧批次抵达，不能让旧摘要恢复已被替换的引用。
-          if (request.changed.has(key.id) && !sameSniffSession(key, loadedSniffSession(key.id))) continue
           if (sameSniffSession(key, row) && !request.removed.has(key.id)) next.set(key.id, row)
         }
         readCount.value += batch.length
       }
       summaries.value = next
     } catch {
-      if (request === pending) error.value = '未能完整读取会话摘要。请检查历史记录后重试，工作区引用已保留。'
+      if (request === pending) readFailed()
     } finally {
       if (request === pending) {
         pending = null
         loading.value = false
+        scheduleUpdates()
       }
     }
   }
@@ -132,6 +171,7 @@ export function useSniffWorkspaces() {
 
   function close() {
     visible.value = false
+    cancelUpdates()
     pending = null
     loading.value = false
     summaries.value = null
@@ -180,24 +220,82 @@ export function useSniffWorkspaces() {
     if (!active.value || !summaries.value || !keys.length) return
     const removed = new Set(keys)
     active.value.keys = active.value.keys.filter(key => !removed.has(key))
+    for (const key of keys) {
+      const refs = updates.get(key.id)
+      if (refs?.includes(key)) updates.set(key.id, refs.filter(item => item !== key))
+    }
+    scheduleUpdates()
     void save()
   }
 
-  function invalidate(ids, removed) {
-    if (!visible.value) return
-    const map = pending?.next || summaries.value
-    let changed = false
-    for (const id of ids) {
-      pending?.changed.add(id)
-      if (!removed && (!map?.has(id) || sameSniffSession(map.get(id), loadedSniffSession(id)))) continue
-      pending?.removed.add(id)
-      if (map?.delete(id)) changed = true
+  function scheduleUpdates() {
+    updating.value = updates.size > 0
+    if (!updating.value || pending || updateRead || updateTimer != null) return
+    updateTimer = setTimeout(flushUpdates, updateInterval)
+  }
+
+  // 连续淘汰只触发一次列表投影；实时摘要必须经工作区接口过滤后才能参与筛选。
+  async function flushUpdates() {
+    updateTimer = null
+    if (!updates.size) return
+    const request = new Map(updates)
+    updateRead = request
+    const keys = [...request.values()].flat()
+    const rows = new Map()
+    try {
+      for (let i = 0; i < keys.length; i += batchSize) {
+        const batch = await readBatch(keys.slice(i, i + batchSize))
+        if (request !== updateRead) return
+        for (const [id, row] of batch) rows.set(id, row)
+      }
+      let changed = false
+      for (const [id, refs] of request) {
+        // 每次增量生成一个新引用。同一会话在读取期间再次变化时留给下一批。
+        if (updates.get(id) !== refs) continue
+        updates.delete(id)
+        const row = rows.get(id)
+        if (refs.some(key => sameSniffSession(key, row))) summaries.value.set(id, row)
+        else summaries.value.delete(id)
+        changed = true
+      }
+      if (changed) triggerRef(summaries)
+    } catch {
+      if (request === updateRead) readFailed()
+    } finally {
+      if (request === updateRead) {
+        updateRead = null
+        scheduleUpdates()
+      }
     }
-    if (changed && !pending) triggerRef(summaries)
+  }
+
+  function invalidate(ids, removed, reconcile = false) {
+    if (!visible.value || (!pending && !summaries.value)) return
+    for (const id of ids) {
+      const keys = members.value.get(id)
+      if (!keys) continue
+      // 校准只覆盖主列表的当前历史范围，缺席不等同于从存储中删除。
+      if (reconcile) {
+        updates.set(id, [...keys])
+        continue
+      }
+      const latest = !removed && loadedSniffSession(id)
+      const key = latest && keys.find(item => sameSniffSession(item, latest))
+      if (key) {
+        updates.set(id, [key])
+      } else if (pending) {
+        pending.removed.add(id)
+        pending.next.delete(id)
+        updates.delete(id)
+      } else {
+        updates.set(id, [])
+      }
+    }
+    scheduleUpdates()
   }
 
   watch(historyDelta, delta => {
-    if (delta) invalidate(delta.ids, delta.removed)
+    if (delta) invalidate(delta.ids, delta.removed, delta.reconcile)
   }, { flush: 'sync' })
   // A pruned reference may be outside the main list's loaded range.
   watch(visible, (shown, _, onCleanup) => {
@@ -215,7 +313,7 @@ export function useSniffWorkspaces() {
       return { key, row: sameSniffSession(key, row) ? row : null }
     })
   })
-  const expired = computed(() => entries.value.filter(item => !item.row).map(item => item.key))
+  const expired = computed(() => updating.value ? [] : entries.value.filter(item => !item.row).map(item => item.key))
   const filtered = computed(() => {
     if (!active.value) return []
     const { query, filter } = active.value
@@ -229,7 +327,8 @@ export function useSniffWorkspaces() {
         [row.url, row.method, row.statusCode, row.contentType].some(field => String(field ?? '').toLowerCase().includes(text))
     })
   })
-  const exportKeys = computed(() => filtered.value.filter(item => item.row).map(item => sniffSessionKey(item.key)))
+  const exportCount = computed(() => updating.value ? 0 : filtered.value.reduce((n, item) => n + Number(!!item.row), 0))
+  const exportKeys = computed(() => exportCount.value ? filtered.value.filter(item => item.row).map(item => sniffSessionKey(item.key)) : [])
   const pageRows = computed(() => {
     const start = ((active.value?.page || 1) - 1) * workspacePageSize
     return filtered.value.slice(start, start + workspacePageSize)
@@ -240,7 +339,7 @@ export function useSniffWorkspaces() {
   })
 
   return {
-    visible, available, groups, active, source, picked, loading, readCount, error, saveError, save,
-    expired, filtered, pageRows, exportKeys, open, close, select, refresh, create, nameError, rename, removeGroup, add, remove,
+    visible, available, groups, active, source, picked, loading, updating, readCount, error, saveError, save,
+    expired, filtered, pageRows, exportCount, exportKeys, open, close, select, refresh, create, nameError, rename, removeGroup, add, remove,
   }
 }
