@@ -1,4 +1,5 @@
 //! Real loopback client and disposable application data only.
+use mercury_capture::{CaptureService, types::CaptureRequest};
 use mercury_core::Context;
 use mercury_mcp::{METHODS, Service};
 use reqwest::{Client, RequestBuilder, StatusCode};
@@ -31,6 +32,14 @@ fn available() -> u16 {
 }
 
 impl Fixture {
+    fn client() -> Client {
+        Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap()
+    }
+
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
@@ -39,11 +48,7 @@ impl Fixture {
             sink.lock().unwrap().push((name.to_owned(), data));
         });
         let service = Service::new(ctx.clone());
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .unwrap();
+        let client = Self::client();
         let port = available();
         let original = service.dispatch("GetMcpStatus", &[]).await.unwrap();
         assert_eq!(original["enabled"], false);
@@ -66,6 +71,29 @@ impl Fixture {
 
     async fn status(&self) -> Value {
         self.service.dispatch("GetMcpStatus", &[]).await.unwrap()
+    }
+
+    async fn with_capture() -> (Self, CaptureService) {
+        let mut fixture = Self::new().await;
+        let capture = CaptureService::isolated(fixture.ctx.clone());
+        fixture.service = Service::with_capture(fixture.ctx.clone(), capture.clone());
+        fixture.start().await;
+        (fixture, capture)
+    }
+
+    async fn wait_for_calls(&self, count: u64) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while self.status().await["calls"].as_u64().unwrap() < count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn changes(&self, args: Value) -> Value {
+        let text = self.call("sniff_wait_changes", args).await.unwrap();
+        serde_json::from_str(&text).unwrap()
     }
 
     async fn start(&self) {
@@ -124,6 +152,171 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn sniff_wait_changes_reports_only_counts_in_the_bound_store() {
+    let (f, capture) = Fixture::with_capture().await;
+    let store = &capture.proxy.store;
+    let other = tempfile::tempdir().unwrap();
+    let other_capture = CaptureService::isolated(Context::new(other.path().into()));
+    other_capture
+        .proxy
+        .store
+        .upsert(CaptureRequest {
+            id: "separate".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        f.changes(json!({"timeoutMs": 0})).await,
+        json!({"status": "timeout", "revision": 0, "changeCount": 0})
+    );
+    for bad in [
+        json!({"afterRevision": -1}),
+        json!({"timeoutMs": 30001}),
+        json!({"timeoutMs": "0"}),
+        json!({"taskId": "separate"}),
+        json!({"sessionId": "private"}),
+    ] {
+        assert!(f.call("sniff_wait_changes", bad).await.is_err());
+    }
+    let sample = CaptureRequest {
+        id: "private".into(),
+        url: "https://local.invalid/?secret=sample".into(),
+        headers: [("Authorization".into(), "sample".into())].into(),
+        req_body_raw: b"sensitive".to_vec(),
+        ..Default::default()
+    };
+    store.upsert(sample.clone()).unwrap();
+    assert_eq!(
+        f.changes(json!({})).await,
+        json!({"status": "changed", "revision": 1, "changeCount": 1})
+    );
+    f.service
+        .dispatch("SetMcpShowSecrets", &[json!(true)])
+        .await
+        .unwrap();
+    store.upsert(sample).unwrap();
+    assert_eq!(
+        f.changes(json!({"afterRevision": 1})).await,
+        json!({"status": "changed", "revision": 2, "changeCount": 1})
+    );
+    assert!(store.delete("private"));
+    assert_eq!(
+        f.changes(json!({"afterRevision": 1, "timeoutMs": 0})).await,
+        json!({"status": "changed", "revision": 3, "changeCount": 2})
+    );
+    store.clear().unwrap();
+    for cursor in [0, 3, u64::MAX] {
+        assert_eq!(
+            f.changes(json!({"afterRevision": cursor})).await,
+            json!({"status": "reset", "revision": 4, "changeCount": 0})
+        );
+    }
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        f.changes(json!({"afterRevision": 4, "timeoutMs": 40}))
+            .await,
+        json!({"status": "timeout", "revision": 4, "changeCount": 0})
+    );
+    assert!(start.elapsed() >= Duration::from_millis(30));
+    assert!(!capture.proxy.is_running());
+    assert_eq!(f.status().await["allowSend"], false);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn sniff_wait_changes_wakes_all_waiters_and_leaves_room_for_other_tools() {
+    let (f, capture) = Fixture::with_capture().await;
+    // Single-thread runtime: a blocking wait would also prevent this writer and
+    // the other authenticated requests from making progress.
+    let (a, b, ()) = tokio::join!(
+        f.changes(json!({})),
+        f.changes(json!({"timeoutMs": 30000})),
+        async {
+            f.wait_for_calls(2).await;
+            assert!(
+                f.call("sniff_wait_changes", json!({"timeoutMs": 0}))
+                    .await
+                    .unwrap_err()
+                    .contains("繁忙")
+            );
+            assert!(f.call("codec_ops", json!({})).await.is_ok());
+            capture
+                .proxy
+                .store
+                .upsert(CaptureRequest {
+                    id: "new".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+    );
+    assert_eq!(
+        a,
+        json!({"status": "changed", "revision": 1, "changeCount": 1})
+    );
+    assert_eq!(a, b);
+    let (reply, ()) = tokio::join!(f.changes(json!({"afterRevision": 1})), async {
+        f.wait_for_calls(5).await;
+        capture.proxy.store.clear().unwrap();
+    });
+    assert_eq!(
+        reply,
+        json!({"status": "reset", "revision": 2, "changeCount": 0})
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn sniff_wait_changes_releases_slots_on_disconnect_rotation_and_stop() {
+    let (mut f, _capture) = Fixture::with_capture().await;
+    let wait = || f.call("sniff_wait_changes", json!({"timeoutMs": 30000}));
+    let (revoked, ()) = tokio::join!(wait(), async {
+        tokio::select! {
+            reply = wait() => panic!("unexpected response: {reply:?}"),
+            _ = f.wait_for_calls(2) => {}
+        }
+        // Dropping the second HTTP request must free its slot before expiry.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match f.call("sniff_wait_changes", json!({"timeoutMs": 0})).await {
+                    Ok(reply) => {
+                        assert!(reply.contains("timeout"));
+                        break;
+                    }
+                    Err(err) => assert!(err.contains("繁忙")),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        f.service.dispatch("ResetMcpToken", &[]).await.unwrap();
+    });
+    assert!(revoked.unwrap_err().contains("取消"));
+    let calls = f.status().await["calls"].as_u64().unwrap();
+    let request = f.request().await.json(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "sniff_wait_changes", "arguments": {"timeoutMs": 30000}}
+    }));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (_, ()) = tokio::join!(request.send(), async {
+            f.wait_for_calls(calls + 1).await;
+            f.stop().await;
+        });
+    })
+    .await
+    .unwrap();
+    // A pooled connection from the stopped listener can still be closing.
+    f.client = Fixture::client();
+    f.start().await;
+    assert_eq!(
+        f.changes(json!({"timeoutMs": 0})).await["status"],
+        "timeout"
+    );
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn handshake_tool_catalog_and_notifications() {
     let fixture = Fixture::new().await;
     fixture.start().await;
@@ -163,6 +356,15 @@ async fn handshake_tool_catalog_and_notifications() {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         assert_eq!(tool["annotations"]["openWorldHint"], name == "http_send");
+        if name == "sniff_wait_changes" {
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            assert_eq!(tool["annotations"]["destructiveHint"], false);
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            assert_eq!(properties.len(), 2);
+            assert_eq!(properties["afterRevision"]["default"], 0);
+            assert_eq!(properties["timeoutMs"]["default"], 10000);
+            assert_eq!(properties["timeoutMs"]["maximum"].as_f64(), Some(30000.0));
+        }
         if name == "run_analysis" {
             let schema = &tool["inputSchema"];
             assert!(schema["properties"]["steps"].is_object());
@@ -198,6 +400,7 @@ async fn handshake_tool_catalog_and_notifications() {
             "sniff_read_body",
             "sniff_search",
             "sniff_status",
+            "sniff_wait_changes",
             "symmetric_crypto",
             "todo_add",
             "todo_update",
@@ -205,6 +408,13 @@ async fn handshake_tool_catalog_and_notifications() {
         ]
     );
     assert_eq!(fixture.status().await["calls"], 0);
+    assert_eq!(
+        fixture
+            .call("sniff_wait_changes", json!({}))
+            .await
+            .unwrap_err(),
+        "抓包模块未初始化"
+    );
     fixture.stop().await;
 }
 

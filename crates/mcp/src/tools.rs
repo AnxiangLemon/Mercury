@@ -19,6 +19,7 @@ use super::{
     Metrics,
     capture_tools::{self, McpCaptureCtx},
     notes, now_ms, text,
+    transport::RequestLifetime,
 };
 
 pub(super) type ToolResult = Result<String, String>;
@@ -168,6 +169,12 @@ static ALLOWED: LazyLock<Vec<Allowed>> = LazyLock::new(|| {
             |_, cap, _: capture_tools::Empty| capture_tools::sniff_status(cap),
         ),
         cap_tool(
+            "sniff_wait_changes",
+            "只读等待本机 Sniff 的变更。afterRevision 默认为 0，后续传上次返回的 revision。timeoutMs 默认 10000，范围 0–30000，0 立即检查。仅返回 JSON 状态 status、游标 revision、提交次数 changeCount（含重复更新和删除）。changed 表示有变更，timeout 表示超时，reset 表示历史清空、替换或游标超出窗口，请以返回的 revision 重新同步。超时和重置计数为 0。最多同时等待 2 个请求。",
+            true,
+            |_, _, _: capture_tools::SniffWaitChangesIn| Err("async".into()),
+        ),
+        cap_tool(
             "sniff_list",
             "列出 Sniff 已捕获的 HTTP 会话摘要（不含正文），支持按 host、URL、方法、状态码、类型过滤。",
             true,
@@ -241,6 +248,7 @@ pub(super) struct Handler {
     ctx: Context,
     metrics: Arc<Metrics>,
     permits: Arc<Semaphore>,
+    wait_permits: Arc<Semaphore>,
     stopped: CancellationToken,
     capture_ctx: McpCaptureCtx,
 }
@@ -256,8 +264,28 @@ impl Handler {
             ctx,
             metrics,
             permits: Arc::new(Semaphore::new(4)),
+            wait_permits: Arc::new(Semaphore::new(2)),
             stopped,
             capture_ctx,
+        }
+    }
+
+    async fn wait_changes(&self, args: Value, context: RequestContext<RoleServer>) -> ToolResult {
+        let lifetime = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<RequestLifetime>())
+            .ok_or("缺少 MCP 请求授权")?;
+        let input = serde_json::from_value(args).map_err(|_| "等待参数格式错误")?;
+        let _slot = self
+            .wait_permits
+            .try_acquire()
+            .map_err(|_| "等待服务繁忙，请稍后重试")?;
+        tokio::select! {
+            biased;
+            _ = lifetime.0.cancelled() => Err("MCP 等待已取消".into()),
+            _ = context.ct.cancelled() => Err("MCP 等待已取消".into()),
+            result = capture_tools::sniff_wait_changes(&self.capture_ctx, input) => result,
         }
     }
 }
@@ -299,7 +327,7 @@ impl ServerHandler for Handler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let tool = ALLOWED
             .iter()
@@ -316,7 +344,10 @@ impl ServerHandler for Handler {
         let args = Value::Object(request.arguments.unwrap_or_default());
         self.metrics.calls.fetch_add(1, Ordering::Relaxed);
         self.metrics.last_call.store(now_ms(), Ordering::Relaxed);
-        let result = if request.name == "http_send" {
+        let result = if request.name == "sniff_wait_changes" {
+            let _permit = permit;
+            self.wait_changes(args, context).await
+        } else if request.name == "http_send" {
             let _permit = permit;
             if stopped.is_cancelled() {
                 Err("MCP 服务已停止".into())

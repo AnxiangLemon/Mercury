@@ -3,7 +3,12 @@
 use super::CaptureStore;
 use crate::types::CaptureSummary;
 use serde::Serialize;
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    ops::RangeInclusive,
+    time::Duration,
+};
+use tokio::sync::watch;
 
 // The ordinary notification queue coalesces rows and holds at most 1,024.
 // Retain IDs only. A longer gap is repaired from the paged source of truth.
@@ -15,6 +20,13 @@ pub(super) struct ChangeLog {
     latest: u64,
     reset: u64,
     ids: VecDeque<String>,
+    changed: watch::Sender<()>,
+}
+
+impl ChangeLog {
+    fn window(&self) -> RangeInclusive<u64> {
+        self.latest - self.ids.len() as u64..=self.latest
+    }
 }
 
 #[derive(Serialize)]
@@ -37,6 +49,7 @@ impl CaptureStore {
             log.ids.pop_front();
         }
         log.ids.push_back(id.to_owned());
+        let _ = log.changed.send(());
         log.latest
     }
 
@@ -45,6 +58,7 @@ impl CaptureStore {
         log.latest += 1;
         log.reset = log.latest;
         log.ids.clear();
+        let _ = log.changed.send(());
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -55,11 +69,28 @@ impl CaptureStore {
         self.changes.lock().reset
     }
 
+    /// Wait until the revision differs from `since` or the timeout elapses.
+    /// Return the replayable cursor range through the current revision.
+    /// No session data or IDs are copied into the notification.
+    pub async fn wait_for_revision(&self, since: u64, timeout: Duration) -> RangeInclusive<u64> {
+        let mut revisions = {
+            let log = self.changes.lock();
+            if since != log.latest || timeout.is_zero() {
+                return log.window();
+            }
+            // Subscribe under the same lock as the check, before any writer
+            // can advance the log. A burst needs only one wake-up.
+            log.changed.subscribe()
+        };
+        let _ = tokio::time::timeout(timeout, revisions.changed()).await;
+        self.changes.lock().window()
+    }
+
     pub(crate) fn changes_after(&self, since: u64, limit: usize) -> ChangePage {
         let state = self.sessions.read();
         let log = self.changes.lock();
-        let first = log.latest - log.ids.len() as u64;
-        let reset = since < first || since > log.latest;
+        let window = log.window();
+        let reset = !window.contains(&since);
         let mut page = ChangePage {
             revision: log.latest,
             reset,
@@ -77,7 +108,7 @@ impl CaptureStore {
         };
         let mut seen = HashSet::new();
         page.revision = since;
-        for id in log.ids.range((since - first) as usize..) {
+        for id in log.ids.range((since - window.start()) as usize..) {
             page.revision += 1;
             if !seen.insert(id) {
                 continue;
@@ -106,6 +137,25 @@ mod tests {
             id: id.into(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn revision_wait_matches_the_replay_window_even_after_rollover_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let check = |since| store.wait_for_revision(since, Duration::ZERO);
+        assert_eq!(check(0).await, 0..=0);
+        for _ in 0..WINDOW {
+            store.note_change("row");
+        }
+        let end = WINDOW as u64;
+        assert_eq!(check(0).await, 0..=end);
+        store.note_change("row");
+        assert_eq!(check(0).await, 1..=end + 1);
+        store.note_reset();
+        assert_eq!(check(end + 1).await, end + 2..=end + 2);
+        store.note_change("row");
+        assert_eq!(check(end + 2).await, end + 2..=end + 3);
     }
 
     #[test]

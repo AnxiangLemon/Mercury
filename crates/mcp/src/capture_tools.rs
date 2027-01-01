@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -94,6 +95,22 @@ fn clip(s: &str, max_chars: usize) -> String {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Empty {}
+
+const MAX_WAIT_MS: u64 = 30_000;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SniffWaitChangesIn {
+    #[serde(default)]
+    after_revision: u64,
+    #[serde(default = "default_wait_ms")]
+    #[schemars(range(max = MAX_WAIT_MS))]
+    timeout_ms: u64,
+}
+
+fn default_wait_ms() -> u64 {
+    10_000
+}
 
 #[derive(Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -233,6 +250,29 @@ pub(super) fn sniff_status(cap: &McpCaptureCtx) -> ToolResult {
     let svc = cap.require_capture()?;
     let st = svc.proxy.status();
     serde_json::to_string_pretty(&st).map_err(|e| e.to_string())
+}
+
+pub(super) async fn sniff_wait_changes(
+    cap: &McpCaptureCtx,
+    input: SniffWaitChangesIn,
+) -> ToolResult {
+    let store = &cap.require_capture()?.proxy.store;
+    if input.timeout_ms > MAX_WAIT_MS {
+        return Err(format!("timeoutMs 不能超过 {MAX_WAIT_MS}"));
+    }
+    let since = input.after_revision;
+    let window = store
+        .wait_for_revision(since, Duration::from_millis(input.timeout_ms))
+        .await;
+    let revision = *window.end();
+    let (status, count) = if !window.contains(&since) {
+        ("reset", 0)
+    } else if revision == since {
+        ("timeout", 0)
+    } else {
+        ("changed", revision - since)
+    };
+    Ok(json!({"status": status, "revision": revision, "changeCount": count}).to_string())
 }
 
 pub(super) fn sniff_list(cap: &McpCaptureCtx, input: SniffListIn) -> ToolResult {
