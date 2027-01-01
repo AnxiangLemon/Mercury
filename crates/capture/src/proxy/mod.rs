@@ -1,5 +1,6 @@
 mod body;
 mod health;
+mod monitor;
 mod prefix;
 pub(crate) mod session;
 mod sse;
@@ -109,6 +110,7 @@ pub struct CaptureManager {
     transparent: AtomicBool,
     mitm_enabled: AtomicBool,
     request_count: AtomicU64,
+    monitor: Arc<monitor::Counters>,
     last_request: RwLock<LastRequest>,
     session: Mutex<Option<session::Session>>,
     start_gate: tokio::sync::Mutex<()>,
@@ -202,6 +204,7 @@ impl CaptureManager {
             transparent: AtomicBool::new(false),
             mitm_enabled: AtomicBool::new(true),
             request_count: AtomicU64::new(0),
+            monitor: Arc::default(),
             last_request: RwLock::default(),
             session: Mutex::new(None),
             start_gate: tokio::sync::Mutex::new(()),
@@ -491,6 +494,7 @@ impl CaptureManager {
         }
 
         self.request_count.store(0, Ordering::Relaxed);
+        self.monitor.reset_run();
         *self.last_request.write() = Default::default();
         let session = session::Session::default();
         *active = Some(session.clone());
@@ -865,10 +869,11 @@ impl CaptureManager {
     /// without going through an extra HTTP CONNECT loopback hop.
     pub async fn handle_transparent_connection(
         self: Arc<Self>,
-        mut stream: TcpStream,
+        stream: TcpStream,
         peer_addr: SocketAddr,
         nat_target: Option<TransparentTarget>,
     ) {
+        let mut stream = self.monitor.connect(stream);
         let (peek_buf, hello) = match prefix::read_prefix(&mut stream).await {
             Ok(value) => value,
             Err(e) => {
@@ -882,7 +887,7 @@ impl CaptureManager {
             .map(|t| t.app_name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                let port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
+                let port = stream.socket.local_addr().map(|a| a.port()).unwrap_or(0);
                 lookup_tcp_client_process(peer_addr, port).1
             });
 
@@ -968,7 +973,7 @@ impl CaptureManager {
 
     async fn handle_client_connection(self: Arc<Self>, stream: TcpStream, peer_addr: SocketAddr) {
         let (_, app_name) = lookup_tcp_client_process(peer_addr, self.port());
-        let io = TokioIo::new(stream);
+        let io = TokioIo::new(self.monitor.connect(stream));
         let mgr = self.clone();
         let svc = service_fn(move |req: Request<Incoming>| {
             let mgr = mgr.clone();
@@ -1360,6 +1365,7 @@ impl CaptureManager {
         peer_addr: SocketAddr,
         app_name: String,
     ) -> Response<ProxyBody> {
+        let activity = self.monitor.request();
         let started = Instant::now();
         let timestamp = Utc::now();
         let http_version = if req.version() == Version::HTTP_2 {
@@ -1732,6 +1738,7 @@ impl CaptureManager {
             let mgr = self.clone();
             if let Some(client_up) = client_upgrade {
                 session::spawn(async move {
+                    let _activity = activity;
                     if let (Ok(c_io), Ok(s_io)) = tokio::join!(client_up, server_upgrade) {
                         let writer = admitted.then(|| ws_writer::start(mgr, session_id, ws_seq));
                         ws::relay_websocket(TokioIo::new(c_io), TokioIo::new(s_io), move |frame| {
@@ -1921,6 +1928,7 @@ impl CaptureManager {
                 started,
                 timing,
                 (upload_budget, download_budget),
+                activity,
             ))
         } else {
             self.record_capture(cap).await;
@@ -1983,12 +1991,14 @@ impl CaptureManager {
         started: Instant,
         mut timing: Option<upstream::ExchangeTiming>,
         budgets: (Option<body::Reservation>, Option<body::Reservation>),
+        activity: monitor::RequestActivity,
     ) -> ProxyBody {
         // A small bounded queue propagates downstream backpressure. Stop polling the
         // origin immediately if an idle SSE client goes away.
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(2);
         let mgr = self.clone();
         session::spawn_finalizing(move |cancel| async move {
+            let _activity = activity;
             // Register and finalize in the same tracked task. Cancellation while
             // waiting for SQLite must not leave a permanently live history row.
             let id = cap.id.clone();
@@ -2150,10 +2160,12 @@ impl CaptureManager {
                 true
             }
             Ok(None) => {
+                self.monitor.rejected.fetch_add(1, Ordering::Relaxed);
                 self.emit_warn("会话未记录，请检查存储配额及历史写入状态");
                 false
             }
             Err(e) => {
+                self.monitor.rejected.fetch_add(1, Ordering::Relaxed);
                 self.emit_warn(format!("保存会话失败: {e}"));
                 false
             }

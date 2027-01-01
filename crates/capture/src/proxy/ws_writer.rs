@@ -1,6 +1,6 @@
 //! Each upgraded socket has one producer (the joined relay) and one ordered
 //! writer. Neither SQLite nor a slow storage device may block the wire relay.
-use super::{CaptureManager, session};
+use super::{CaptureManager, monitor, session};
 use crate::types::{WsDropped, WsFrame};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -23,6 +23,7 @@ pub(super) struct Sender {
     // None wakes the writer when only counters fit in the global byte budget.
     tx: mpsc::Sender<Option<Queued>>,
     budget: Arc<Semaphore>,
+    monitor: Arc<monitor::Counters>,
     dropped: Arc<Mutex<WsDropped>>,
 }
 
@@ -51,6 +52,7 @@ impl Sender {
             slot.send(Some(Queued { frame, permit }));
             return;
         }
+        self.monitor.ws_queue_drop();
         let mut dropped = self.dropped.lock();
         dropped.account(&frame);
         if dropped.count == 1 {
@@ -66,6 +68,7 @@ pub(super) fn start(mgr: Arc<CaptureManager>, id: String, seq: i64) -> Sender {
     let sender = Sender {
         tx,
         budget: mgr.ws_budget.clone(),
+        monitor: mgr.monitor.clone(),
         dropped: dropped.clone(),
     };
     // The relay is cancellation-scoped. Dropping its sender closes the
@@ -272,6 +275,7 @@ mod tests {
                 (n, n, 6)
             );
             assert_eq!(row.ws_retained_count, if byte_pressure { 0 } else { 2000 });
+            assert_eq!(mgr.monitor_snapshot()["wsQueueDropped"], 6);
             assert_eq!((row.request_size, row.response_size), (n * 2, n * 2));
             assert_eq!(mgr.ws_budget.available_permits(), QUEUE_BYTES);
         }

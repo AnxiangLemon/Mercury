@@ -41,6 +41,7 @@ pub const METHODS: &[&str] = &[
     "StopGlobalRedirect",
     "GetGlobalRedirectStatus",
     "GetCaptureHealth",
+    "GetCaptureMonitor",
     "GetCaptureStatus",
     "StartCaptureTask",
     "ListCaptureTasks",
@@ -457,6 +458,12 @@ impl CaptureService {
                     .map_err(|_| "抓包诊断暂不可用".to_owned())
             }
             "GetCaptureStatus" => Ok(json!(self.proxy.status())),
+            "GetCaptureMonitor" => {
+                let proxy = self.proxy.clone();
+                tokio::task::spawn_blocking(move || proxy.monitor_snapshot())
+                    .await
+                    .map_err(|_| "抓包监控暂不可用".to_owned())
+            }
             "DiagnoseHTTPSProxy" => Ok(json!(self.proxy.diagnose_https_proxy())),
             "RetrySystemProxyRestore" => {
                 self.proxy.retry_system_proxy_restore()?;

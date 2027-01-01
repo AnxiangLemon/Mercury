@@ -214,6 +214,14 @@ impl Default for HistoryPolicy {
 
 type OnPruned = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 
+pub(crate) struct StoreUsage {
+    pub history_count: usize,
+    pub history_limit: usize,
+    pub persist_bodies: bool,
+    pub bytes: i64,
+    pub full: bool,
+}
+
 /// Thread-safe HTTP/WS capture session store backed by SQLite + external body files.
 pub struct CaptureStore {
     ctx: Context,
@@ -361,12 +369,37 @@ impl CaptureStore {
     }
 
     pub fn store_full(&self) -> bool {
-        let limit = self.writer.lock().limit;
-        let st = self.sessions.read();
-        if limit > 0 && st.order.len() >= limit && self.store_bytes() <= MAX_CAPTURE_STORE_BYTES {
-            return false;
+        self.usage().full
+    }
+
+    pub(crate) fn usage(&self) -> StoreUsage {
+        let policy = *self.writer.lock();
+        let sessions = self.sessions.read();
+        let history_count = sessions.order.len();
+        let bytes = self.store_bytes();
+        let can_prune =
+            policy.limit > 0 && history_count >= policy.limit && bytes <= MAX_CAPTURE_STORE_BYTES;
+        StoreUsage {
+            history_count,
+            history_limit: policy.limit,
+            persist_bodies: policy.persist_bodies,
+            bytes,
+            full: !can_prune
+                && (bytes >= MAX_CAPTURE_STORE_BYTES || history_count >= MAX_CAPTURE_SESSIONS),
         }
-        self.store_bytes() >= MAX_CAPTURE_STORE_BYTES || st.order.len() >= MAX_CAPTURE_SESSIONS
+    }
+
+    /// Physical file lengths, independent of the logical quota. Do not open
+    /// SQLite or enumerate the directory containing external body files.
+    pub(crate) fn database_bytes(&self) -> Option<u64> {
+        let dir = &self.ctx.data_dir;
+        let db = fs::metadata(dir.join(SESSION_DB_FILE)).ok()?;
+        let wal = match fs::metadata(dir.join(format!("{SESSION_DB_FILE}-wal"))) {
+            Ok(info) if info.is_file() => info.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            _ => return None,
+        };
+        db.is_file().then(|| db.len().saturating_add(wal))
     }
 
     pub fn session_count(&self) -> usize {

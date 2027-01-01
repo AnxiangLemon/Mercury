@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Clone)]
 pub(super) struct Budget {
     free: Arc<AtomicUsize>,
+    pub(super) limit: usize,
     headroom: usize,
 }
 
@@ -26,9 +27,14 @@ impl Default for Budget {
 }
 
 impl Budget {
+    pub(super) fn used_bytes(&self) -> usize {
+        self.limit.saturating_sub(self.free.load(Ordering::Relaxed))
+    }
+
     fn new(bytes: usize, headroom: usize) -> Self {
         Self {
             free: Arc::new(AtomicUsize::new(bytes)),
+            limit: bytes,
             headroom,
         }
     }

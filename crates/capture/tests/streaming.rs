@@ -119,6 +119,45 @@ async fn read_head(conn: &mut BufReader<TcpStream>) -> String {
 }
 
 #[tokio::test]
+async fn monitor_tracks_client_bytes_and_activity_until_stream_cancellation() {
+    let f = Fixture::new().await;
+    timeout(LIMIT, async {
+        let address = f.origin.local_addr().unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", f.service.proxy.port())).await.unwrap();
+        let mut client = BufReader::new(stream);
+        let head = format!("GET http://{address}/events HTTP/1.1\r\nHost: {address}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        let (mut origin, _) = f.accept().await;
+        let before = f.service.dispatch("GetCaptureMonitor", &[]).await.unwrap();
+        assert_eq!(before["running"], true);
+        assert_eq!(before["activeConnections"], 1);
+        assert_eq!(before["activeRequests"], 1);
+        assert_eq!(before["uploadBytes"], head.len());
+        assert_eq!(before["downloadBytes"], 0);
+        assert_eq!(before["requestCount"], 0);
+
+        origin.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1024\r\n\r\ndata: ping\n\n").await.unwrap();
+        let response = read_head(&mut client).await;
+        let mut message = [0; 12];
+        client.read_exact(&mut message).await.unwrap();
+        assert_eq!(&message, b"data: ping\n\n");
+        let stream = f.service.dispatch("GetCaptureMonitor", &[]).await.unwrap();
+        assert_eq!(stream["downloadBytes"], response.len() + message.len());
+        assert_eq!(stream["requestCount"], 1);
+        assert_eq!(stream["activeRequests"], 1);
+        // The live sampler reserves at least 1 KiB, even for a tiny event.
+        assert_eq!(stream["bodyBufferBytes"], 1024);
+
+        f.service.proxy.stop_and_wait().await.unwrap();
+        let stopped = f.service.dispatch("GetCaptureMonitor", &[]).await.unwrap();
+        assert_ne!(stopped["epoch"], before["epoch"]);
+        assert_eq!(stopped["activeConnections"], 0);
+        assert_eq!(stopped["activeRequests"], 0);
+        assert_eq!(stopped["bodyBufferBytes"], 0);
+    }).await.expect("monitor stalled a loopback transfer");
+}
+
+#[tokio::test]
 async fn chunked_download_keeps_both_cookies_and_does_not_revive_cleared_history() {
     let f = Fixture::new().await;
     let (resume, wait) = oneshot::channel();

@@ -74,7 +74,15 @@ async fn websocket_burst_keeps_wire_bytes_and_cursor_through_stop_and_reopen() {
         )
         .await;
         send(&mut server, &mut client, b"\x81\x03end").await;
+        let live = service.dispatch("GetCaptureMonitor", &[]).await.unwrap();
+        assert_eq!(live["activeConnections"], 1);
+        assert_eq!(live["activeRequests"], 1);
         service.proxy.stop_and_wait().await.unwrap();
+        let stopped = service.dispatch("GetCaptureMonitor", &[]).await.unwrap();
+        assert_eq!(stopped["activeConnections"], 0);
+        assert_eq!(stopped["activeRequests"], 0);
+        assert_eq!(stopped["wsQueueDropped"], 0);
+        assert_eq!(stopped["wsQueueBytes"], 0);
         let row = service.proxy.get_summary(id).unwrap();
         assert_eq!(
             (
