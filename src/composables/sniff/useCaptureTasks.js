@@ -21,8 +21,8 @@ function capturing(task, now) {
   return task?.phase === 'running' && !(Date.parse(task.expiresAt) <= now) && !(task.count >= task.maxSessions)
 }
 
-function readable(task, now) {
-  if (task?.phase !== 'finished') return capturing(task, now)
+function readable(task, now, listError) {
+  if (task?.phase !== 'finished') return !listError && capturing(task, now)
   return !task.awaitingStatus && task.cleanupSeconds !== 0 && !(Date.parse(task.cleanupAt) <= now)
 }
 
@@ -64,12 +64,12 @@ export function useCaptureTasks() {
   const opening = computed(() => open.value && selectedId.value === null)
   const selected = computed(() => tasks.value.find(task => task.id === selectedId.value))
   const active = computed(() => tasks.value.find(task => task.phase !== 'finished'))
-  const now = ref(Date.now())
-  const canPreview = computed(() => capturing(selected.value, now.value))
-  const canReadPage = computed(() => readable(selected.value, now.value))
+  const now = ref(Date.now()), listError = ref('')
+  const canPreview = computed(() => !listError.value && capturing(selected.value, now.value))
+  const canReadPage = computed(() => readable(selected.value, now.value, listError.value))
   const rows = shallowRef([]), cursors = shallowRef([0]), nextBefore = ref(0)
   const preview = shallowRef(null), previewBusy = ref(false), pageBusy = ref(false)
-  const action = ref(''), notice = ref(''), listError = ref(''), cleared = ref(false)
+  const action = ref(''), notice = ref(''), cleared = ref(false)
   let visible = false, timer, clockTimer, reading, queued = false
   let listVersion = 0, pageVersion = 0, previewVersion = 0, loadedRevision
 
@@ -115,7 +115,7 @@ export function useCaptureTasks() {
 
   async function loadPage(path = cursors.value) {
     const task = selected.value
-    if (!open.value || !readable(task, Date.now()) || pageBusy.value) return
+    if (!open.value || !readable(task, Date.now(), listError.value) || pageBusy.value) return
     if (path !== cursors.value) hidePreview()
     const token = ++pageVersion
     const before = path.at(-1)
@@ -123,7 +123,7 @@ export function useCaptureTasks() {
     try {
       const page = await api.GetCaptureTaskPage(task.id, before, 100)
       if (token !== pageVersion) return
-      if (!readable(selected.value, Date.now())) return resetPage()
+      if (!readable(selected.value, Date.now(), listError.value)) return resetPage()
       if (!Array.isArray(page?.items) || (page.hasMore && (!Number.isSafeInteger(page.nextBefore)
         || page.nextBefore <= 0 || (before && page.nextBefore >= before)))) throw new Error()
       rows.value = page.items.map(summary)
@@ -179,8 +179,8 @@ export function useCaptureTasks() {
       if (!Array.isArray(list)) throw new Error()
       const prior = selected.value
       tasks.value = list
-      tick()
       listError.value = ''
+      tick()
       if (!open.value) return
       const current = selected.value
       if (selectedId.value === null) return void select(tasks.value[0]?.id || '')
@@ -189,8 +189,9 @@ export function useCaptureTasks() {
       if (loadedRevision !== current.revision) void loadPage()
     } catch {
       if (token !== listVersion) return
-      hidePreview()
+      // 两次轮询间任务可能已满额并清理。保留手动停止入口，作废未确认的活动页和版本。
       listError.value = '无法确认临时任务状态，请刷新重试。'
+      tick()
     }
   }
 
