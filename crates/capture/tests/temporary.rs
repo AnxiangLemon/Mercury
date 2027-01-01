@@ -541,6 +541,34 @@ async fn reaching_the_limit_finishes_both_concurrent_responses_including_the_las
 }
 
 #[tokio::test]
+async fn a_pipelined_request_after_the_last_admission_never_reaches_the_origin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = CaptureService::isolated(Context::new(tmp.path().into()));
+    let port = free_port().await;
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let job = start(&service, json!({"name":"last","port":port,"maxSessions":1})).await;
+    timeout(LIMIT, async {
+        let mut client = TcpStream::connect(("127.0.0.1",port)).await.unwrap();
+        let request = format!("GET http://{addr}/last HTTP/1.1\r\nHost: {addr}\r\n\r\nGET http://{addr}/later HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let (mut first, _) = origin.accept().await.unwrap();
+        assert!(read_header(&mut first).await.starts_with("GET /last "));
+        first.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").await.unwrap();
+        drop(first);
+        assert!(read_header(&mut client).await.starts_with("HTTP/1.1 200"));
+        let mut text = [0; 4];
+        client.read_exact(&mut text).await.unwrap();
+        assert_eq!(&text, b"done");
+        let info = finished(&service,&job).await;
+        assert_eq!(info["reason"], "limit");
+        assert_eq!(info["count"], 1);
+        assert!(timeout(Duration::from_millis(100), origin.accept()).await.is_err(),
+            "the already open client started another upstream request after quota");
+    }).await.expect("last response completed");
+}
+
+#[tokio::test]
 async fn rejects_invalid_limits_and_cleans_long_lived_streams_without_counting_updates_as_sessions()
 {
     let tmp = tempfile::tempdir().unwrap();

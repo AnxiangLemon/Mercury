@@ -44,6 +44,7 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -989,6 +990,31 @@ impl CaptureManager {
 
     // ── Explicit HTTP Proxy Connection Handling ─────────────────────────────
 
+    async fn serve_until_quota<F: Future>(
+        &self,
+        connection: F,
+        shutdown: impl FnOnce(Pin<&mut F>),
+    ) {
+        tokio::pin!(connection);
+        if let Some(quota) = self.store.task_quota() {
+            tokio::select! {
+                biased;
+                _ = quota.wait() => shutdown(connection.as_mut()),
+                _ = &mut connection => return,
+            }
+        }
+        let _ = connection.await;
+    }
+
+    // A single poll can finish a response and dispatch another request before
+    // the connection driver observes the quota, especially with HTTP pipelining.
+    fn task_limit_response(&self) -> Option<Response<ProxyBody>> {
+        self.store
+            .task_quota()?
+            .full()
+            .then(|| error_response(StatusCode::SERVICE_UNAVAILABLE, "Capture task completed"))
+    }
+
     async fn handle_client_connection(self: Arc<Self>, stream: TcpStream, peer_addr: SocketAddr) {
         let (_, app_name) = lookup_tcp_client_process(peer_addr, self.port());
         let io = TokioIo::new(self.monitor.connect(stream));
@@ -1003,14 +1029,8 @@ impl CaptureManager {
         builder.preserve_header_case(true);
         builder.title_case_headers(false);
         let connection = builder.serve_connection(io, svc).with_upgrades();
-        tokio::pin!(connection);
-        if let Some(quota) = self.store.task_quota() {
-            tokio::select! {
-                _ = &mut connection => return,
-                _ = quota.wait() => connection.as_mut().graceful_shutdown(),
-            }
-        }
-        let _ = connection.await;
+        self.serve_until_quota(connection, |c| c.graceful_shutdown())
+            .await;
     }
 
     async fn handle_proxy_request(
@@ -1032,6 +1052,9 @@ impl CaptureManager {
         peer_addr: SocketAddr,
         app_name: String,
     ) -> Response<ProxyBody> {
+        if let Some(response) = self.task_limit_response() {
+            return response;
+        }
         let authority = req.uri().to_string();
         let (target_host, target_port) = split_authority(&authority, 443);
         let settings = self.active_settings();
@@ -1155,9 +1178,10 @@ impl CaptureManager {
                 });
                 let mut h1 = hyper::server::conn::http1::Builder::new();
                 h1.preserve_header_case(true);
-                let _ = h1
+                let connection = h1
                     .serve_connection(TokioIo::new(prefixed), svc)
-                    .with_upgrades()
+                    .with_upgrades();
+                mgr.serve_until_quota(connection, |c| c.graceful_shutdown())
                     .await;
             } else {
                 let cur_settings = mgr.active_settings();
@@ -1312,14 +1336,8 @@ impl CaptureManager {
         let mut auto = AutoServerBuilder::new(session::SessionExecutor);
         auto.http1().preserve_header_case(true);
         let connection = auto.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc);
-        tokio::pin!(connection);
-        if let Some(quota) = self.store.task_quota() {
-            tokio::select! {
-                _ = &mut connection => return,
-                _ = quota.wait() => connection.as_mut().graceful_shutdown(),
-            }
-        }
-        let _ = connection.await;
+        self.serve_until_quota(connection, |c| c.graceful_shutdown())
+            .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1397,6 +1415,9 @@ impl CaptureManager {
         peer_addr: SocketAddr,
         app_name: String,
     ) -> Response<ProxyBody> {
+        if let Some(response) = self.task_limit_response() {
+            return response;
+        }
         let activity = self.monitor.request();
         let started = Instant::now();
         let timestamp = Utc::now();
