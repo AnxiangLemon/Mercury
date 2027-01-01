@@ -96,9 +96,17 @@ function flushPendingOps() {
   for (const op of ops) op();
 }
 
+// 只记录已加载的序号范围。跨域返回时重读最新摘要，不保留一份可能已经过期的列表。
+export function loadedSniffRange() {
+  const minSeq = nextBefore
+    ? sniffSessions.value.reduce((n, row) => row.seq > 0 ? Math.min(n, row.seq) : n, nextBefore)
+    : 0;
+  return { minSeq, all: !historyHasMore.value };
+}
+
 // 以序号游标分页，未提交的事件在快照提交后重放。翻页不应覆盖更新过的行。
 export async function loadSniffSessionsFromBackend({
-  earlier = false, all = false, host = historyHost.value, preserveRange = false, reconcile = false,
+  earlier = false, all = false, host = historyHost.value, preserveRange = false, reconcile = false, minSeq = 0,
   current = /** @type {() => boolean} */ (() => true),
 } = {}) {
   if (!current() || (earlier && (!historyHasMore.value || historyLoading.value))) return;
@@ -111,9 +119,7 @@ export async function loadSniffSessionsFromBackend({
   const settling = (preserveRange || reconcile) && !earlier && sameHost;
   if (settling) flushPendingOps();
   // 尾批可能带来新会话。保留旧分页边界，不能只按行数回读而挤掉最早的会话。
-  const floor = settling && nextBefore
-    ? sniffSessions.value.reduce((n, row) => row.seq > 0 ? Math.min(n, row.seq) : n, nextBefore)
-    : 0;
+  const floor = settling ? loadedSniffRange().minSeq : earlier ? 0 : minSeq;
   const rows = new Map();
   let cursor = earlier ? nextBefore : 0;
   let revision = null;
@@ -136,7 +142,7 @@ export async function loadSniffSessionsFromBackend({
         cursor = floor;
         break;
       }
-      if (!cursor || (!settling && !all && rows.size >= requested) || (floor && cursor === floor)) break;
+      if (!cursor || (!settling && !all && !floor && rows.size >= requested) || (floor && cursor === floor)) break;
     }
     if (earlier) {
       for (const row of sniffSessions.value) rows.set(row.id, row);

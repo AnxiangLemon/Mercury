@@ -1,5 +1,5 @@
 import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { historyHost, loadSniffSessionsFromBackend } from '../useSniffSessions'
+import { historyHost, loadedSniffRange, loadSniffSessionsFromBackend, snapshotGeneration } from '../useSniffSessions'
 import { sameSniffSession, sniffSessionKey } from '@/utils/sniffTraffic'
 import { searchRange } from '@/utils/sniffSearch'
 import { wsFrameId } from '@/utils/sniff'
@@ -67,6 +67,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
     previous ??= {
       filter: activeFilter.value, text: searchText.value,
       host: historyHost.value, draft: historyControls?.value?.host, follow: proxy.followTail.value,
+      range: historyHost.value ? loadedSniffRange() : null,
     }
     target.value = hit
     pending.value = true
@@ -176,7 +177,12 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
     activeFilter.value = saved.filter
     searchText.value = saved.text
     proxy.followTail.value = saved.follow
-    if (restoreHost) await loadSniffSessionsFromBackend({ host: saved.host, current })
+    if (restoreHost) {
+      const restore = loadSniffSessionsFromBackend({ host: saved.host, ...saved.range, current })
+      const snapshot = snapshotGeneration()
+      await restore
+      if (snapshot !== snapshotGeneration()) return false
+    }
     if (!current()) return false
     if (historyControls?.value && saved.draft != null) historyControls.value.host = saved.draft
     return true

@@ -337,3 +337,69 @@ test('返回搜索后在途详情和跨域页不会写入，已经在原域名�
   assert.deepEqual(ui.sniffSessions.value.map(item => item.id), ['a'])
   assert.equal(p.searchText.value, '原筛选')
 })
+
+async function pagedSearch(t, total) {
+  const p = await setup(t, [], 'a.test')
+  const remote = { ...row('other', 2000), host: 'b.test' }
+  const paging = { total, reads: 0 }
+  mock.page = (before, size, host) => {
+    if (!host) return { items: [remote], hasMore: false }
+    paging.reads++
+    const last = before ? before - 1 : paging.total
+    const items = Array.from({ length: Math.min(last, size) }, (_, i) => ({
+      ...row('local' + (last - i), last - i), host,
+    }))
+    return { items, hasMore: last > size, nextBefore: items.at(-1)?.seq }
+  }
+  mock.detail = id => ({ ...ui.loadedSniffSession(id) })
+  await ui.loadSniffSessionsFromBackend()
+  return { p, paging }
+}
+
+test('跨域返回保留原分页下界，新增一条时显示 501 条，继续加载更早不跳行', async t => {
+  const { p, paging } = await pagedSearch(t, 999)
+  assert.equal(ui.sniffSessions.value[0].seq, 500)
+  await p.openSearchMatch(hit('other', 'url', '', 'https'))
+  paging.total++
+  assert.ok(await p.returnToSearch())
+  assert.equal(ui.sniffSessions.value.length, 501)
+  assert.equal(ui.sniffSessions.value[0].seq, 500)
+  assert.equal(ui.historyHasMore.value, true)
+  await ui.loadSniffSessionsFromBackend({ earlier: true })
+  assert.equal(ui.sniffSessions.value.length, 1000)
+  assert.equal(ui.sniffSessions.value[0].seq, 1)
+  assert.equal(ui.historyHasMore.value, false)
+})
+
+test('跨域返回恢复加载全部，同域翻页不回退，主动换域名仍只读第一页', async t => {
+  const { p, paging } = await pagedSearch(t, 501)
+  await p.openSearchMatch(hit('local501', 'url', '', 'https'))
+  await ui.loadSniffSessionsFromBackend({ earlier: true, all: true })
+  assert.ok(await p.returnToSearch())
+  assert.equal(paging.reads, 2)
+  assert.equal(ui.sniffSessions.value.length, 501)
+  await p.openSearchMatch(hit('other', 'url', '', 'https'))
+  assert.ok(await p.returnToSearch())
+  assert.equal(ui.sniffSessions.value.length, 501)
+  assert.equal(ui.historyHasMore.value, false)
+  await ui.loadSniffSessionsFromBackend({ host: 'new.test' })
+  assert.equal(ui.sniffSessions.value.length, 500)
+  assert.equal(ui.historyHasMore.value, true)
+})
+
+test('较新的历史查询取代跨域恢复时，不覆盖新域名草稿或重开搜索弹窗', async t => {
+  const { p } = await pagedSearch(t, 501)
+  await p.openSearchMatch(hit('other', 'url', '', 'https'))
+  const late = Promise.withResolvers()
+  mock.page = () => late.promise
+  const returning = p.returnToSearch()
+  await settle()
+  mock.page = () => ({ items: [], hasMore: false })
+  await ui.loadSniffSessionsFromBackend({ host: 'new.test' })
+  p.historyControls.value.host = 'new.test'
+  late.resolve({ items: [row('late')], hasMore: false })
+  assert.equal(await returning, false)
+  assert.equal(ui.historyHost.value, 'new.test')
+  assert.equal(p.historyControls.value.host, 'new.test')
+  assert.equal(ui.sniffSessions.value.length, 0)
+})
