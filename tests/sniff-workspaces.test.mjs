@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { loadModule } from './load-module.mjs'
 
 const ui = await loadModule([
+  'composables/sniff/useSniffSync.js',
   'composables/sniff/useSniffWorkspaces.js', 'composables/useSniffSessions.js', 'utils/preferencesStore.js', 'desktop/api.js',
 ], {
   'desktop/api.js': `
@@ -15,7 +16,8 @@ const ui = await loadModule([
     }
     export const GetCaptureWorkspaceSummaries = keys => mock.read(keys)
     export const GetCaptureSummary = () => { throw new Error('unexpected individual query') }
-    export const GetCapturePage = async () => ({ items: [], hasMore: false })
+    export const GetCapturePage = (...args) => mock.page(...args)
+    export const GetCaptureChanges = (...args) => mock.changes(...args)
   `,
   'desktop/runtime.js': `
     import { mock } from './api.js'
@@ -40,6 +42,8 @@ function start(t, groups = []) {
   ui.clearSniffSessions()
   ui.patchPrefSection('sniffWorkspaces', { groups })
   ui.mock.read = keys => keys.map(item => row(item.seq))
+  ui.mock.page = () => ({ items: [], hasMore: false })
+  ui.mock.changes = () => ({ reset: true })
   ui.mock.failSave = false
   const scope = ui.effectScope()
   t.after(async () => {
@@ -50,6 +54,94 @@ function start(t, groups = []) {
   })
   return scope.run(() => ui.useSniffWorkspaces())
 }
+
+function syncHistory(t) {
+  const scope = ui.effectScope()
+  const sync = scope.run(() => ui.useSniffSync({ applySessionBatch: ui.applySniffBatch }))
+  sync.start(ui.captureRevision.value)
+  t.after(() => { sync.stop(); scope.stop() })
+  return sync
+}
+
+for (const mode of ['跨域通知', '重置校准']) {
+  test(mode + '后，工作区只核对受影响的成员，并将 HTTP 200 中途断流从传输中移入异常', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const state = start(t, [group('历史', 1, 3)])
+    const initial = { ...row(1), host: 'example.test', revision: 1 }
+    const other = { ...row(3), host: 'other.test', revision: 1 }
+    const terminal = { ...initial, streaming: false, error: 'secret', url: initial.url + '?secret', revision: 2 }
+    const cross = mode === '跨域通知'
+    ui.mock.page = () => ({ items: cross ? [other] : [initial, other], revision: 1 })
+    await ui.loadSniffSessionsFromBackend({ host: cross ? 'other.test' : '' })
+    const sync = syncHistory(t)
+    await state.open([])
+    state.active.value.filter = 'streaming'
+    assert.deepEqual(state.exportKeys.value, [key(1)])
+    const calls = []
+    ui.mock.read = keys => {
+      calls.push(keys)
+      return [{ ...row(1), streaming: false, failed: true }]
+    }
+    ui.mock.page = () => ({ items: [terminal, other], revision: 2 })
+    if (cross) sync.receive([terminal])
+    else sync.observe(2)
+    await settle()
+    assert.equal(ui.captureRevision.value, 2)
+    assert.equal(ui.loadedSniffSession('id1'), cross ? undefined : terminal)
+    t.mock.timers.tick(280)
+    await settle()
+    assert.deepEqual(calls, [[key(1)]])
+    assert.equal(state.exportCount.value, 0)
+    state.active.value.filter = 'error'
+    assert.deepEqual(state.exportKeys.value, [key(1)])
+    assert.doesNotMatch(JSON.stringify(state.pageRows.value), /secret/)
+  })
+}
+
+test('域名外补齐、实时消息和缺席校准复用工作区队列，过期与清空不被旧读取覆盖', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const state = start(t, [group('其他域名', 1, 2)])
+  ui.mock.page = () => ({ items: [], revision: 1 })
+  await ui.loadSniffSessionsFromBackend({ host: 'other.test' })
+  const sync = syncHistory(t)
+  await state.open([])
+  const reads = []
+  const tick = async () => { t.mock.timers.tick(150); await settle() }
+  ui.mock.read = keys => {
+    reads.push(keys)
+    return keys.map(item => row(item.seq))
+  }
+  ui.mock.changes = () => ({ revision: 2, items: [{ ...row(1), host: 'example.test', revision: 2 }] })
+  sync.observe(2)
+  await settle()
+  sync.receive([{ ...row(1), host: 'example.test', revision: 3 }])
+  await tick()
+  assert.deepEqual(reads, [[key(1)]])
+  assert.deepEqual(ui.sniffSessions.value, [])
+  ui.mock.changes = () => ({ revision: 4, removedIds: ['id1'] })
+  sync.observe(4)
+  await settle()
+  await tick()
+  assert.deepEqual(state.expired.value, [key(1)])
+  assert.equal(reads.length, 1)
+  const pending = Promise.withResolvers()
+  ui.mock.read = keys => { reads.push(keys); return pending.promise }
+  ui.mock.changes = () => ({ reset: true })
+  ui.mock.page = () => ({ items: [], revision: 5 })
+  sync.observe(5)
+  await settle()
+  await tick()
+  assert.deepEqual(reads.at(-1), [key(1), key(2)])
+  assert.deepEqual(state.exportKeys.value, [])
+  ui.mock.read = () => []
+  sync.stop()
+  ui.clearSniffSessions()
+  pending.resolve([row(1), row(2)])
+  await tick()
+  assert.deepEqual(state.expired.value, [key(1), key(2)])
+  assert.deepEqual(state.exportKeys.value, [])
+  assert.equal(ui.outsideHistoryDelta.value, null)
+})
 
 test('名称校验、批量去重、同一会话可分入多组，偏好只写引用和名称', async t => {
   const state = start(t)
@@ -294,6 +386,18 @@ test('5 万条工作区连续淘汰 30 次只合并投影一次，不向后端�
   assert.equal(state.expired.value.length, 30)
   assert.equal(state.exportCount.value, 49_970)
   assert.equal(state.filtered.value.length, 49_970)
+  ui.historyHost.value = 'other.test'
+  const calls = []
+  ui.mock.read = refs => { calls.push(refs); return [row(40)] }
+  for (let i = 1; i <= 30; i++) {
+    ui.applySniffBatch([{ ...row(40), host: 'example.test', revision: i }, row(50_000 + i)])
+    t.mock.timers.tick(3)
+  }
+  assert.deepEqual(calls, [])
+  t.mock.timers.tick(100)
+  await settle()
+  assert.deepEqual(calls, [[key(40)]])
+  assert.equal(state.exportCount.value, 49_970)
 })
 
 test('在途实时核对遇到新版本、切组、关闭、失败时不会发布旧摘要', async t => {

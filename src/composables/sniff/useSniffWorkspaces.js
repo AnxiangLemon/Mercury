@@ -3,7 +3,7 @@ import { GetCaptureWorkspaceSummaries } from '@/desktop/api'
 import { Events } from '@/desktop/runtime'
 import { getPrefSection, isPreferencesReady, patchPrefSection, flushPrefSave } from '@/utils/preferencesStore'
 import { sameSniffSession, sniffSessionKey } from '@/utils/sniffTraffic'
-import { historyDelta, historyPageRevision, loadedSniffSession } from '../useSniffSessions'
+import { historyDelta, historyPageRevision, loadedSniffSession, outsideHistoryDelta } from '../useSniffSessions'
 
 const section = 'sniffWorkspaces'
 const batchSize = 500
@@ -294,8 +294,26 @@ export function useSniffWorkspaces() {
     scheduleUpdates()
   }
 
+  // 增量日志重置后，主快照可能只覆盖当前域名或部分历史。只在校准时遍历成员，
+  // 跳过已确认未变的版本。范围外、无版本或复用 ID 的引用仍需走工作区摘要接口。
+  function* reconcileIds(previousRevision) {
+    for (const id of members.value.keys()) {
+      const latest = loadedSniffSession(id)
+      const before = summaries.value?.get(id)
+      if (latest?.revision > 0 && latest.revision <= previousRevision && sameSniffSession(before, latest)
+        && before.streaming === latest.streaming && before.statusCode === latest.statusCode
+        && !!before.failed === !!(latest.failed || latest.error)) continue
+      yield id
+    }
+  }
+
   watch(historyDelta, delta => {
-    if (delta) invalidate(delta.ids, delta.removed, delta.reconcile)
+    if (!delta) return
+    const ids = delta.reconcile ? reconcileIds(delta.previousRevision) : delta.ids
+    invalidate(ids, delta.removed, delta.reconcile)
+  }, { flush: 'sync' })
+  watch(outsideHistoryDelta, delta => {
+    if (delta) invalidate(delta.ids, delta.removed, !delta.removed)
   }, { flush: 'sync' })
   // A pruned reference may be outside the main list's loaded range.
   watch(visible, (shown, _, onCleanup) => {

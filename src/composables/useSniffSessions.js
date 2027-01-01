@@ -7,6 +7,8 @@ import * as GoApp from '@/desktop/api';
 export const sniffSessions = shallowRef([]);
 // 实时变动和自动补齐只通知 ID。主动翻页、清空等由 historyPageRevision 通知。
 export const historyDelta = shallowRef(null);
+// 未进入主列表的变更也可能属于工作区。只发 ID，不把其他域名的行放入列表。
+export const outsideHistoryDelta = shallowRef(null);
 export const captureRevision = ref(null);
 export const historyHost = ref('');
 export const historyLoading = ref(false);
@@ -200,11 +202,12 @@ export async function loadSniffSessionsFromBackend({
     historyHost.value = selectedHost;
     sniffSessions.value = sortSessions(Array.from(rows.values()));
     rebuildIndex(sniffSessions.value);
+    const previousRevision = captureRevision.value;
     if (!earlier) captureRevision.value = revision;
     if (removed) {
       removeMarks(removed);
       if (removed.size) historyRemovalRevision.value += 1;
-      historyDelta.value = { ids: removed, removed: removed.size > 0, reconcile: true };
+      historyDelta.value = { ids: removed, removed: removed.size > 0, reconcile: true, previousRevision };
     } else {
       historyDelta.value = null;
       historyPageRevision.value += 1;
@@ -256,6 +259,9 @@ export async function ensureSniffSessionVisible(id, current = () => true, target
 function removeRows(ids) {
   removeMarks(ids);
   const removed = new Set(ids.filter(id => sniffSessionIndex.has(id)));
+  if (ids.length > removed.size) {
+    outsideHistoryDelta.value = { ids: ids.filter(id => !removed.has(id)), removed: true };
+  }
   if (!removed.size) return false;
   const rows = sniffSessions.value;
   let prefix = 0;
@@ -290,6 +296,7 @@ export function clearSniffSessions() {
   pendingBatch = null;
   captureRevision.value = null;
   historyDelta.value = null;
+  outsideHistoryDelta.value = null;
   historyHasMore.value = false;
   historyLoading.value = false;
   historyHost.value = '';
@@ -356,8 +363,13 @@ function applySniffBatchNow(batch) {
   const filterHost = hostKey(historyHost.value);
   let accepted = false;
   const changed = new Set();
+  const outside = [];
   for (const session of batch) {
-    if (!session?.id || (filterHost && hostKey(session.host) !== filterHost)) continue;
+    if (!session?.id) continue;
+    if (filterHost && hostKey(session.host) !== filterHost) {
+      outside.push(session.id);
+      continue;
+    }
     const position = sniffSessionIndex.get(session.id);
     if (position == null) {
       sniffSessionIndex.set(session.id, firstPosition + current.length);
@@ -378,5 +390,6 @@ function applySniffBatchNow(batch) {
     triggerRef(sniffSessions);
     historyDelta.value = { ids: changed, removed: false };
   }
+  if (outside.length) outsideHistoryDelta.value = { ids: outside, removed: false };
   return accepted;
 }
