@@ -15,7 +15,7 @@ export function monitorSample(raw) {
     'historyCount', 'historyLimit', 'sessionLimit', 'storeBytes', 'storeLimit', 'databaseBytes', 'diskAvailable']) {
     sample[key] = measured(raw[key]) ? raw[key] : null
   }
-  for (const key of ['draining', 'storeFull', 'persistBodies', 'historyError']) {
+  for (const key of ['draining', 'storeFull', 'persistBodies', 'historyWritable', 'historyError']) {
     sample[key] = typeof raw[key] === 'boolean' ? raw[key] : null
   }
   return sample
@@ -39,14 +39,23 @@ export function monitorView(s, previous) {
       text: format(value) + ' / ' + format(limit) }
   }
   const warnings = []
-  if (s.historyError) warnings.push('历史恢复或清理失败，请检查历史记录并备份数据。')
+  if (s.historyWritable === false) {
+    warnings.push('无法写入历史，本次抓包仅保留在内存，退出前请导出。')
+  } else if (s.historyError) {
+    warnings.push(s.historyWritable
+      ? '历史正文清理未完成，请检查历史记录并重试清理。'
+      : '历史恢复或清理失败，无法确认写入状态，退出前请导出。')
+  }
   if (s.storeFull) warnings.push('历史额度已满，请先导出需要保留的会话，再清理历史。')
   if (s.diskAvailable === 0) warnings.push('数据盘没有可用空间，可能无法保存新会话。')
   if (s.rejectedCount > 0) warnings.push('有会话未能记录，请检查历史额度、保留策略和写入状态。')
   if (s.wsQueueDropped > 0) warnings.push('部分 WebSocket 消息未进入保存队列，转发不受此限制。')
   const retention = !measured(s.historyLimit) ? '保留条数未知' : s.historyLimit
     ? '自动保留最近 ' + s.historyLimit + ' 条，超出后清理旧记录' : '未开启自动清理'
-  const bodies = s.persistBodies == null ? '正文落盘状态未知' : s.persistBodies ? '正文落盘' : '正文不落盘'
+  let bodies = '正文落盘状态未知'
+  if (s.historyWritable === false) bodies = '仅保留在内存'
+  else if (s.persistBodies === false) bodies = '正文不落盘'
+  else if (s.historyWritable && s.persistBodies) bodies = '正文落盘'
   return {
     running: s.running,
     status: s.running ? '正在抓包' : s.draining ? '正在保存记录' : '监听已停止',

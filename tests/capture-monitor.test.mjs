@@ -42,6 +42,22 @@ test('额度、落盘、数据库和数据盘分开显示，保留上限不代�
   assert.equal(warning.available, '0 B')
 })
 
+test('区分历史禁写、正文清理失败与旧版后端的未知状态', () => {
+  const view = overrides => monitorView(sample({ historyError: true, persistBodies: true, ...overrides }))
+  const memory = view({ historyWritable: false })
+  assert.match(memory.warnings.join(''), /仅保留在内存.*退出前请导出/)
+  assert.doesNotMatch(memory.retention, /正文落盘/)
+  assert.match(memory.retention, /内存/)
+  const cleanup = view({ historyWritable: true, persistBodies: false })
+  assert.match(cleanup.warnings.join(''), /清理/)
+  assert.doesNotMatch(cleanup.warnings.join(''), /仅保留在内存|恢复失败/)
+  assert.match(cleanup.retention, /正文不落盘/)
+  const legacy = view({})
+  assert.match(legacy.retention, /未知/)
+  assert.doesNotMatch(legacy.warnings.join(''), /仅保留在内存/)
+  assert.match(view({ historyWritable: true, historyError: false }).retention, /正文落盘$/)
+})
+
 test('未知、缺失和错误数据不误报为零，不携带后端任意文本', () => {
   const current = sample({
     diskAvailable: null, databaseBytes: -1, historyLimit: 'private', host: 'private',

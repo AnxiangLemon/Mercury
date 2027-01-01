@@ -127,6 +127,9 @@ impl CaptureManager {
     pub(crate) fn monitor_snapshot(&self) -> Value {
         static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
         let usage = self.store.usage();
+        // A load failure disables history writes even when body persistence
+        // was configured. A pending cleanup alone does not disable metadata.
+        let history_writable = self.store.writes_history();
         let history_error = !self.store.history_load_error().is_empty();
         let database_bytes = self.store.database_bytes();
         let disk_available = disk_available(&self.ctx.data_dir);
@@ -169,7 +172,8 @@ impl CaptureManager {
             "storeBytes": usage.bytes,
             "storeLimit": MAX_CAPTURE_STORE_BYTES,
             "storeFull": usage.full,
-            "persistBodies": usage.persist_bodies,
+            "historyWritable": history_writable,
+            "persistBodies": history_writable && usage.persist_bodies,
             "historyError": history_error,
             "databaseBytes": database_bytes,
             "diskAvailable": disk_available,
@@ -280,6 +284,43 @@ mod tests {
         let status = svc.proxy.status();
         assert_eq!(status.request_count, u64::from(admit));
         assert_eq!(status.last_request.is_empty(), !admit);
+    }
+
+    #[tokio::test]
+    async fn monitor_reports_memory_only_admission_when_history_cannot_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("sniff-sessions-v2.db")).unwrap();
+        let svc = CaptureService::isolated(Context::new(tmp.path().to_owned()));
+        assert!(svc.proxy.store.persist_bodies());
+        assert!(
+            svc.proxy
+                .record_capture(CaptureRequest {
+                    id: "memory".into(),
+                    req_body_raw: vec![1; 512],
+                    ..Default::default()
+                })
+                .await
+        );
+        let report = svc.dispatch("GetCaptureMonitor", &[]).await.unwrap();
+        assert_eq!(report["historyCount"], 1);
+        assert_eq!(report["historyError"], true);
+        assert_eq!(report["persistBodies"], false);
+        assert_eq!(report["historyWritable"], false);
+        assert!(report["databaseBytes"].is_null());
+        assert!(svc.proxy.store.persist_bodies());
+    }
+
+    #[tokio::test]
+    async fn cleanup_failure_does_not_mean_history_is_memory_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = CaptureService::isolated(Context::new(tmp.path().to_owned()));
+        let store = &svc.proxy.store;
+        std::fs::create_dir(store.body_dir().join("pending-req.bin")).unwrap();
+        assert!(store.set_persist_bodies(false).is_err());
+        let report = svc.dispatch("GetCaptureMonitor", &[]).await.unwrap();
+        assert_eq!(report["historyError"], true);
+        assert_eq!(report["historyWritable"], true);
+        assert_eq!(report["persistBodies"], false);
     }
 
     #[tokio::test]

@@ -339,7 +339,7 @@ impl CaptureStore {
         }
     }
 
-    fn writes_history(&self) -> bool {
+    pub(crate) fn writes_history(&self) -> bool {
         self.temporary.is_none() && self.load_error.read().is_empty()
     }
 
