@@ -177,6 +177,16 @@ dd { font-weight: 600; margin: 2px 0 0; overflow-wrap: anywhere; font-size: 15px
 .monitor-gauges progress::-webkit-progress-value { border-radius: 4px; background: var(--el-color-primary); }
 .monitor-disk { margin-top: 12px; border-top: 1px solid var(--divider-color); padding-top: 12px; }
 
+@media (min-width: 561px) and (max-height: 700px) {
+  .health-tabs :deep(.el-tabs__header) { margin-bottom: 8px; }
+  .monitor-rates, .monitor-counters { margin-top: 6px; }
+  .monitor-rates div { display: flex; align-items: baseline; justify-content: space-between; padding: 5px 8px; gap: 4px; }
+  .monitor-rates dd { margin: 0; font-size: 15px; }
+  .capture-monitor h3 { margin: 8px 0 3px; }
+  .monitor-hint { margin-top: 4px; }
+  .monitor-disk { margin-top: 6px; padding-top: 6px; }
+}
+
 @media (max-width: 560px) {
   .monitor-counters { grid-template-columns: repeat(2, 1fr); }
   .monitor-rates, .monitor-disk, .monitor-gauges { grid-template-columns: 1fr; }

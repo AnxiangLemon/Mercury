@@ -104,9 +104,9 @@
             </div>
           </template>
 
-          <form v-else-if="!active" class="task-form" @submit.prevent="start(trusted)">
+          <form v-else-if="!active" :id="formId" class="task-form" @submit.prevent="start(trusted)">
             <strong>新建临时任务</strong>
-            <p class="hint">只监听 127.0.0.1。请在自己的调试客户端指定此代理，使用与普通抓包不同的端口。一次可运行一个临时任务。</p>
+            <p class="hint">只监听 127.0.0.1，请在调试客户端指定代理。端口须与普通抓包不同。</p>
             <div class="form-pair">
               <label>任务名称<el-input v-model="draft.name" aria-label="任务名称" placeholder="例如，登录接口调试" /></label>
               <label>监听端口<el-input v-model="draft.port" aria-label="监听端口" inputmode="numeric" /></label>
@@ -119,27 +119,30 @@
               <label>结束后保留摘要（秒）<el-input v-model="draft.cleanupSeconds" aria-label="清理秒数" placeholder="0–86400" inputmode="numeric" /></label>
             </div>
             <p class="hint">达到时长、条数或 128 MiB 摘要与预览额度时自动停止。保留时长设为 0 时，任务结束即删除。</p>
-            <div>
+            <div class="task-tls">
               <el-checkbox v-model="draft.enableMitm" :disabled="!trusted">解密 HTTPS</el-checkbox>
               <p class="hint">{{ trusted ? '仅在获得授权的调试环境中启用。' : '需已受信任的根证书，临时任务不会安装证书。' }}</p>
             </div>
-            <p v-if="draft.hostFilter.trim()" class="hint">只记录指定域名，其他域名仍可转发，HTTPS 仅建隧道。</p>
-            <p class="hint">沿用已有上游，不改系统代理，不执行规则、断点或自动解析。</p>
-            <div><el-button type="primary" native-type="submit" :loading="action === 'start'" :disabled="!!listError">开始任务</el-button></div>
+            <p v-if="draft.hostFilter.trim()" class="hint">只记录指定域名，其他域名的 HTTPS 流量仅通过隧道转发。</p>
+            <p class="hint">一次限一个任务。沿用已有上游，不改系统代理，不执行规则、断点或自动解析。</p>
           </form>
           <p v-else class="hint">请从列表选择任务查看摘要。</p>
         </section>
       </div>
       <template #footer>
-        <span class="retention">关闭弹窗或切换页面后仍会自动停止和清理。内存中最多保留 8 份已结束任务的摘要，退出应用即清除。</span>
+        <span class="retention">关窗后仍按时停止和清理。内存中最多保留 8 份摘要，退出应用即清除。</span>
         <el-button @click="setOpen(false)">关闭</el-button>
+        <button v-if="!opening && !selected && !active" class="el-button el-button--primary" :form="formId"
+          type="submit" :disabled="!!listError || !!action" :aria-busy="action === 'start'">
+          {{ action === 'start' ? '正在启动…' : '开始任务' }}
+        </button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { onActivated, onDeactivated, onMounted, watch } from 'vue'
+import { onActivated, onDeactivated, onMounted, useId, watch } from 'vue'
 import { Plus, Refresh, Timer, VideoPause } from '@element-plus/icons-vue'
 import { taskCountdown, useCaptureTasks } from '@/composables/sniff/useCaptureTasks'
 import { formatBytes, formatClock, formatDuration } from '@/utils/sniff'
@@ -147,6 +150,7 @@ import { confirmDelete } from '@/utils/confirm'
 import { toastError } from '@/utils/notification'
 
 const props = defineProps({ trusted: Boolean })
+const formId = useId()
 const {
   open, tasks, draft, selected, active, rows, cursors, nextBefore, preview, previewBusy, pageBusy,
   action, notice, listError, setVisible, setOpen, refresh, select, loadPage, hidePreview, showPreview,
@@ -208,6 +212,8 @@ aside { border-right: 1px solid var(--divider-color); padding-right: 14px; }
 .task-error, .failed { color: var(--status-error-fg); }
 .task-error { padding: 8px; background: var(--status-error-bg); margin: 0 0 10px; border-radius: 6px; }
 .task-form { display: grid; gap: 14px; }
+.task-tls { display: flex; align-items: center; flex-wrap: wrap; gap: 0 14px; }
+.task-tls .el-checkbox { margin: 0; }
 .task-form .hint { margin: 0; }
 .task-form label:not(.el-checkbox) { display: grid; gap: 5px; }
 .form-pair, .preview-pair { display: grid; grid-template-columns: minmax(0, 1fr) 130px; gap: 12px; }
@@ -225,6 +231,10 @@ pre { white-space: pre-wrap; overflow: auto; max-height: 15vh; margin: 4px 0 0; 
 .paging { margin-top: 10px; }
 .paging span, .retention { margin-right: auto; }
 .retention { flex: 1 1 200px; align-self: center; text-align: left; }
+@media (max-height: 700px) {
+  .task-form { gap: 8px; }
+  .task-form label:not(.el-checkbox) { gap: 3px; }
+}
 @media (max-width: 880px) {
   .active-label { display: none; }
   .remaining { margin-left: 0; }

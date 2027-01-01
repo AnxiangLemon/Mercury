@@ -200,7 +200,7 @@ nav small, header .el-button:first-of-type { margin-left: auto; }
 .ellipsis { min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 header, .actions, .summary, .filters, .entry, .metadata { display: flex; align-items: center; gap: 6px 10px; }
 .actions, .summary, .filters { flex-wrap: wrap; font-size: 12px; color: var(--secondary-text); }
-.filters .el-input { flex: 1 1 200px; }
+.filters .el-input { flex: 1 1 170px; }
 .filters .el-select { width: 110px; }
 section .el-button + .el-button { margin: 0; }
 .empty, .list { height: min(42vh, 440px); border-block: 1px solid var(--divider-color); }
@@ -216,6 +216,10 @@ section .el-button + .el-button { margin: 0; }
 .address { margin-top: 4px; font-family: var(--font-mono); user-select: text; }
 .warning, .metadata .warning, p[role="alert"] { color: var(--status-warning-fg); }
 .hint { margin: 14px 0 0; font-size: 12px; line-height: 1.6; color: var(--secondary-text); }
+@media (max-height: 700px) {
+  .empty, .list { height: clamp(140px, 100dvh - 408px, 40vh); }
+  aside, section { gap: 9px; }
+}
 @media (max-width: 680px) {
   .workspaces { grid-template-columns: minmax(0, 1fr); }
   aside { border: 0; padding: 0; gap: 6px; }
