@@ -1,21 +1,88 @@
 use super::export::{Body, ExportRows, write_json};
 use crate::storage::CaptureStore;
-use crate::types::{CaptureRequest, is_binary_body};
+use crate::types::{CaptureRequest, MAX_CAPTURE_SESSIONS, is_binary_body};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use chrono::{DateTime, Utc};
 use serde::{
-    Serialize, Serializer,
+    Deserialize, Serialize, Serializer,
     ser::{Error, SerializeSeq},
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+#[derive(Deserialize)]
+struct SessionKey {
+    id: String,
+    seq: i64,
+    timestamp: DateTime<Utc>,
+}
+
+/// A scoped export always requires explicit identities and always redacts.
+pub struct HarSelection(Vec<SessionKey>);
+
+const STALE_SELECTION: &str = "所选会话已过期或被替换，请重新选择";
+
+impl HarSelection {
+    pub fn parse(value: Option<&Value>) -> Result<Self, &'static str> {
+        let invalid = "请选择有效且不重复的会话";
+        let items = value.and_then(Value::as_array).ok_or(invalid)?;
+        if items.is_empty() || items.len() > MAX_CAPTURE_SESSIONS {
+            return Err(invalid);
+        }
+        let mut keys = items
+            .iter()
+            .map(SessionKey::deserialize)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid)?;
+        let mut seen = HashSet::with_capacity(keys.len());
+        for key in &keys {
+            if key.seq <= 0 || key.id.trim().is_empty() || !seen.insert(&key.id) {
+                return Err(invalid);
+            }
+        }
+        keys.sort_unstable_by_key(|key| key.seq);
+        Ok(Self(keys))
+    }
+
+    pub fn write(self, store: &CaptureStore, path: &Path) -> Result<usize, String> {
+        // ExportRows preserves the supplied order but skips missing IDs for
+        // legacy JSON snapshots. A partial selection is never valid for HAR.
+        let ids = self.0.iter().map(|key| key.id.clone()).collect::<Vec<_>>();
+        let rows = ExportRows::new(store, Some(&ids));
+        if rows.keys.len() != ids.len() {
+            return Err(STALE_SELECTION.into());
+        }
+        write_archive(
+            path,
+            HarEntries {
+                rows,
+                redacted: true,
+                selection: Some(self),
+            },
+        )
+    }
+}
 
 pub fn write_har_to_file(
     store: &CaptureStore,
     path: &Path,
     redacted: bool,
 ) -> Result<usize, String> {
+    let mut rows = ExportRows::new(store, None);
+    rows.keys.sort_by_key(|(_, seq)| *seq);
+    write_archive(
+        path,
+        HarEntries {
+            rows,
+            redacted,
+            selection: None,
+        },
+    )
+}
+
+fn write_archive(path: &Path, entries: HarEntries<'_>) -> Result<usize, String> {
     #[derive(Serialize)]
     struct Archive<'a> {
         log: Log<'a>,
@@ -26,13 +93,11 @@ pub fn write_har_to_file(
         creator: Value,
         entries: HarEntries<'a>,
     }
-    let mut rows = ExportRows::new(store, None);
-    rows.keys.sort_by_key(|(_, seq)| *seq);
-    let count = rows.keys.len();
+    let count = entries.rows.keys.len();
     let log = Log {
         version: "1.2",
         creator: json!({"name": "Mercury Rust", "version": env!("CARGO_PKG_VERSION")}),
-        entries: HarEntries { rows, redacted },
+        entries,
     };
     write_json(path, &Archive { log })?;
     Ok(count)
@@ -41,18 +106,25 @@ pub fn write_har_to_file(
 struct HarEntries<'a> {
     rows: ExportRows<'a>,
     redacted: bool,
+    selection: Option<HarSelection>,
 }
 
 impl Serialize for HarEntries<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut hosts = HashMap::new();
         let mut seq = serializer.serialize_seq(Some(self.rows.keys.len()))?;
-        for key in &self.rows.keys {
+        for (index, key) in self.rows.keys.iter().enumerate() {
             // HAR does not contain WS frames. Project just the HTTP fields,
             // including for a connection holding a large message history.
             let (mut entry, bodies, decoded_file) = self
                 .rows
                 .read(key, |req| {
+                    if let Some(selection) = &self.selection {
+                        let expected = &selection.0[index];
+                        if req.seq != expected.seq || req.timestamp != expected.timestamp {
+                            return None;
+                        }
+                    }
                     let mut entry = har_metadata(req, self.redacted, &mut hosts);
                     let mut decoded_file = None;
                     if req.response_body_decoded && !req.response_body_truncated && !req.streaming {
@@ -80,9 +152,10 @@ impl Serialize for HarEntries<'_> {
                             har_body(self.rows.store, req, true),
                         )
                     });
-                    (entry, bodies, decoded_file)
+                    Some((entry, bodies, decoded_file))
                 })
-                .map_err(S::Error::custom)?;
+                .map_err(S::Error::custom)?
+                .ok_or_else(|| S::Error::custom(STALE_SELECTION))?;
             if let Some(file) = decoded_file
                 && let Ok(metadata) = std::fs::metadata(file)
             {
@@ -193,7 +266,7 @@ fn har_metadata(
     };
     let mut content = json!({
         "size": req.response_size,
-        "mimeType": req.content_type,
+        "mimeType": if redacted { "application/octet-stream" } else { &req.content_type },
     });
     if req.response_body_truncated || req.streaming {
         content["_truncated"] = json!(true);
@@ -206,16 +279,22 @@ fn har_metadata(
             .entry(host_key)
             .or_insert_with(|| format!("host-{next_idx}.example.invalid"))
             .clone();
-        let scheme = if req.scheme.is_empty() {
-            "https"
-        } else {
-            &req.scheme
+        // Even method, scheme and Content-Type can carry arbitrary imported
+        // text or header parameters. Only copy known protocol tokens.
+        let scheme = match req.scheme.as_str() {
+            scheme @ ("http" | "https" | "ws" | "wss") => scheme,
+            _ => "https",
+        };
+        let method = match req.method.as_str() {
+            method @ ("GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE"
+            | "TRACE" | "CONNECT") => method,
+            _ => "OTHER",
         };
         return json!({
             "startedDateTime": req.timestamp.to_rfc3339(),
             "time": req.duration.max(0),
             "request": {
-                "method": req.method,
+                "method": method,
                 "url": format!("{scheme}://{anon_host}/"),
                 "httpVersion": http_ver,
                 "cookies": [],
@@ -301,6 +380,32 @@ fn status_text(code: i32) -> &'static str {
 mod tests {
     use super::*;
     use crate::types::CaptureTimings;
+
+    #[test]
+    fn redacted_metadata_never_copies_untrusted_text() {
+        let req = CaptureRequest {
+            method: "private-method".into(),
+            scheme: "private-scheme".into(),
+            content_type: "multipart/form-data; boundary=private-marker".into(),
+            host: "private-site.invalid".into(),
+            url: "https://private-user@private-site.invalid/private-path?q=private-query".into(),
+            headers: [("Cookie".into(), "private-cookie".into())].into(),
+            response_headers: [("Set-Cookie".into(), "private-session".into())].into(),
+            error: "private-error".into(),
+            ..Default::default()
+        };
+        let mut hosts = HashMap::new();
+        let raw = har_metadata(&req, false, &mut hosts);
+        assert_eq!(raw["request"]["method"], req.method);
+        assert_eq!(raw["response"]["content"]["mimeType"], req.content_type);
+        let redacted = har_metadata(&req, true, &mut hosts);
+        assert!(!redacted.to_string().contains("private-"));
+        assert_eq!(redacted["request"]["method"], "OTHER");
+        assert_eq!(
+            redacted["request"]["url"],
+            "https://host-1.example.invalid/"
+        );
+    }
 
     #[test]
     fn dns_is_separate_and_only_standard_nested_ssl_is_exported() {

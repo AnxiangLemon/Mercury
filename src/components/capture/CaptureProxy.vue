@@ -15,6 +15,7 @@
       </template>
     </div>
     <SniffCompareDialog v-if="comparison" :comparison="comparison" @swap="swapBaseline" @close="closeComparison" />
+    <SniffHarExportDialog v-if="harExport" :sessions="harExport" @close="harExport = null" />
     <div v-if="searchTarget" class="sniff-search-return">
       <el-button link type="primary" size="small" @click="backToSearch">返回搜索结果</el-button>
       <span>#{{ searchTarget.seq }} · {{ searchTarget.label }}<template v-if="searchTarget.match.offset != null"> · 字节偏移 {{ searchTarget.match.offset }}</template></span>
@@ -448,6 +449,7 @@ import { sameSniffSession } from '@/utils/sniffTraffic';
 import { GetCaptureSummary } from '@/desktop/api';
 import { toastWarning } from '@/utils/notification';
 import SniffCompareDialog from './SniffCompareDialog.vue';
+import SniffHarExportDialog from './SniffHarExportDialog.vue';
 import { useSniffSearchNavigation } from '@/composables/sniff/useSniffSearchNavigation';
 import HistoryControls from '../HistoryControls.vue';
 import SseTimeline from './SseTimeline.vue';
@@ -483,7 +485,12 @@ const historyControls = ref(null);
 const contextMenuRef = ref(null);
 const { compareMode, baseline, compareTarget, comparison, pickComparison, swapBaseline,
   closeComparison, resetBaseline, toggleComparison } = useSniffCompare();
-watch(() => props.active, active => { if (!active) closeComparison(); });
+watch(() => props.active, active => {
+  if (!active) {
+    closeComparison();
+    harExport.value = null;
+  }
+});
 
 const localActiveFilter = ref('all');
 const localSearchText = ref('');
@@ -560,6 +567,7 @@ const {
   exportSniffSessions,
   exportFilteredSessions,
   exportSniffHAR,
+  harExport,
   importSniffSessions,
   sessions,
   sideDetailStyle,
@@ -1003,7 +1011,9 @@ defineExpose({
 let pageGeneration = 0;
 let viewReady = Promise.resolve();
 function handleProxyKeydown(event) {
-  if (!comparison.value && !event.target?.closest?.('.request-compare')) onGlobalKeydown(event);
+  if (!comparison.value && !harExport.value && !event.target?.closest?.('.request-compare, .sniff-har-dialog')) {
+    onGlobalKeydown(event);
+  }
 }
 onMounted(async () => {
   const generation = pageGeneration;
@@ -1024,6 +1034,7 @@ onActivated(async () => {
 onDeactivated(() => {
   pageGeneration++;
   closeComparison();
+  harExport.value = null;
   stopAutoRefresh();
 });
 

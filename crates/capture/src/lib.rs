@@ -21,6 +21,7 @@ use crate::proxy::CaptureManager;
 use crate::redir::GlobalRedirectManager;
 use crate::redir::filter::RedirectFilter;
 use crate::settings::SniffSettings;
+use crate::storage::har::HarSelection;
 use crate::storage::search::{MAX_DECODED_BODY_BYTES, SearchQuery, decode_for_capture};
 use crate::types::{DEFAULT_PROXY_PORT, DEFAULT_SHIM_PORT};
 use base64::Engine;
@@ -78,6 +79,7 @@ pub const METHODS: &[&str] = &[
     "ImportSniffSessionsPath",
     "ExportSniffHARToPath",
     "ExportRedactedSniffHARToPath",
+    "ExportRedactedSniffHARSelectionToPath",
     // Settings / Rules / Breakpoints
     "GetSniffSettings",
     "SaveSniffSettings",
@@ -603,13 +605,17 @@ impl CaptureService {
             "ExportSniffSessionsToPath"
             | "ExportSniffSessionsByIDs"
             | "ExportSniffHARToPath"
-            | "ExportRedactedSniffHARToPath" => {
+            | "ExportRedactedSniffHARToPath"
+            | "ExportRedactedSniffHARSelectionToPath" => {
                 let by_id = method == "ExportSniffSessionsByIDs";
+                let selection = (method == "ExportRedactedSniffHARSelectionToPath")
+                    .then(|| HarSelection::parse(args.first()))
+                    .transpose()?;
                 let har = matches!(
                     method,
                     "ExportSniffHARToPath" | "ExportRedactedSniffHARToPath"
                 );
-                let redacted = method == "ExportRedactedSniffHARToPath";
+                let redacted = selection.is_some() || method == "ExportRedactedSniffHARToPath";
                 let ids: Option<Vec<String>> = if by_id {
                     Some(
                         serde_json::from_value(args.first().cloned().unwrap_or_else(|| json!([])))
@@ -618,7 +624,7 @@ impl CaptureService {
                 } else {
                     None
                 };
-                let path = str_arg(args, usize::from(by_id))
+                let path = str_arg(args, usize::from(by_id || selection.is_some()))
                     .unwrap_or("")
                     .trim()
                     .to_owned();
@@ -627,7 +633,9 @@ impl CaptureService {
                 }
                 let proxy = self.proxy.clone();
                 tokio::task::spawn_blocking(move || {
-                    let n = if har {
+                    let n = if let Some(selection) = selection {
+                        selection.write(&proxy.store, Path::new(&path))?
+                    } else if har {
                         proxy.export_har(Path::new(&path), redacted)?
                     } else {
                         proxy
@@ -884,6 +892,79 @@ mod lifecycle_tests {
             .unwrap()
             .port();
         (tmp, service, port)
+    }
+
+    #[tokio::test]
+    async fn redacted_har_selection_requires_all_original_sessions_and_keeps_capture_order() {
+        let (tmp, svc, _) = fixture();
+        let path = tmp.path().join("selection.har");
+        let method = "ExportRedactedSniffHARSelectionToPath";
+        let mut keys = Vec::new();
+        for (seq, status_code) in [(1, 201), (2, 302), (3, 404)] {
+            let row = svc
+                .proxy
+                .store
+                .upsert(CaptureRequest {
+                    id: format!("private-id-{seq}"),
+                    seq,
+                    host: format!("private-{seq}.invalid"),
+                    url: format!("https://private-{seq}.invalid/private-path?key=private-query"),
+                    method: "POST".into(),
+                    req_body_raw: b"private-request".to_vec(),
+                    resp_body_raw: b"private-response".to_vec(),
+                    error: "private-error".into(),
+                    status_code,
+                    ..Default::default()
+                })
+                .unwrap();
+            keys.push(json!({"id":row.id, "seq":row.seq, "timestamp":row.timestamp}));
+        }
+        let selection = json!([keys[2], keys[0]]);
+        svc.dispatch(method, &[selection.clone(), json!(path)])
+            .await
+            .unwrap();
+        let output = std::fs::read_to_string(&path).unwrap();
+        assert!(!output.contains("private-"));
+        let data: Value = serde_json::from_str(&output).unwrap();
+        let entries = data["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        for (entry, status, host) in [(&entries[0], 201, 1), (&entries[1], 404, 2)] {
+            assert_eq!(entry["response"]["status"], status);
+            assert_eq!(
+                entry["request"]["url"],
+                format!("https://host-{host}.example.invalid/")
+            );
+            assert!(entry["request"].get("postData").is_none());
+            assert!(entry["response"]["content"].get("text").is_none());
+        }
+
+        let mut wrong_seq = keys[2].clone();
+        wrong_seq["seq"] = json!(4);
+        let mut wrong_time = keys[2].clone();
+        wrong_time["timestamp"] = json!("2001-02-03T04:05:06Z");
+        std::fs::write(&path, "keep original").unwrap();
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!([{"id":"private-input"}]),
+            json!([keys[0], keys[0]]),
+            json!([keys[0], wrong_seq]),
+            json!([keys[0], wrong_time]),
+        ] {
+            let error = svc
+                .dispatch(method, &[invalid, json!(path)])
+                .await
+                .unwrap_err();
+            assert!(!error.contains("private-"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep original");
+        }
+        assert!(svc.proxy.delete_capture("private-id-3"));
+        assert!(
+            svc.dispatch(method, &[selection, json!(path)])
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "keep original");
     }
 
     #[tokio::test]

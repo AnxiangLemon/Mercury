@@ -1,4 +1,4 @@
-import { h, ref } from 'vue';
+import { h, ref, shallowRef } from 'vue';
 import { showNotification, toastWarning, toastInfo, toastError } from '@/utils/notification';
 import { STATUS_TYPE, setAppStatus, setLoadingProgress } from '@/composables/appStatus';
 import { confirmDialog } from '@/utils/confirm';
@@ -11,7 +11,7 @@ import { bypassSslHost, openSniffSettings } from '@/composables/useSniffSettings
 import { openProtoEditor } from '@/composables/useProtoEditor';
 import { COMPONENTS } from '@/constants';
 import { requestCommandTarget } from '@/composables/useCommandPalette';
-import { sniffSessionKey } from '@/utils/sniffTraffic';
+import { sameSniffSession, sniffSessionKey } from '@/utils/sniffTraffic';
 import { formatHexBytes, payloadBytes } from '@/utils/codecBytes';
 import { bytesToBase64 } from '@/utils/responseFormat';
 import { redactRequestData } from '@/utils/shareRedaction';
@@ -29,9 +29,10 @@ const CAPTURE_MARK_COLORS = [
 export function useSniffActions({
   selectedId, sessionMarks, markRevision, sessions, scheduleDissectDetailRefresh, selected,
   fetchCaptureDetail, onNavigate, searchText, closeDetail,
-  clearSessionMark, setSessionMark, onRowClick, refreshProxyStatus, displaySessions, isRunning,
+  clearSessionMark, setSessionMark, onRowClick, refreshProxyStatus, displaySessions, isRunning, snapshotFilteredKeys,
 }) {
   const httpDissectBusy = ref(false);
+  const harExport = shallowRef(null);
 
   const contextSession = ref(null);
 
@@ -62,6 +63,7 @@ export function useSniffActions({
       { label: '用解析器解析', action: 'httpDissect' },
       { label: '复制 URL', action: 'copyUrl' },
       { label: '复制脱敏 URL…', action: 'copyRedactedUrl' },
+      { label: '导出此会话的脱敏 HAR…', action: 'redactedHar' },
       { label: '只看此 Host', action: 'filterHost' },
       { label: '不再解密此 Host', action: 'bypassHost' },
       { divider: true },
@@ -193,6 +195,7 @@ export function useSniffActions({
     const session = contextSession.value;
     if (!session) return;
     if (action === 'diagnostics') return openDiagnostics(session);
+    if (action === 'redactedHar') return exportSniffHAR(true, session);
     if (action === 'openInRequest') {
       try {
         const { target, bytes } = await loadReplaySource(session);
@@ -337,14 +340,17 @@ export function useSniffActions({
     }
   };
 
-  const exportSniffHAR = async (redacted = false) => {
+  const exportSniffHAR = async (redacted = false, session = null) => {
     if (redacted) {
-      try {
-        await confirmDialog('将导出全部会话的时间、耗时、请求方法、协议版本和状态码。站点使用临时编号，移除真实地址、路径、参数、请求与响应头及正文。', '导出脱敏 HAR 摘要', { confirmButtonText: '选择保存位置' });
-      } catch { return; }
+      const keys = snapshotFilteredKeys();
+      const current = session || selected.value;
+      const index = current ? keys.findIndex(key => sameSniffSession(key, current)) : -1;
+      if (session && index < 0) return toastWarning('会话已过期或不在当前筛选结果中，请重新选择');
+      harExport.value = { keys, scope: session ? 'selected' : 'all', selected: index < 0 ? [] : [index] };
+      return;
     }
     try {
-      const msg = redacted ? await GoApp.ExportRedactedSniffHAR() : await GoApp.ExportSniffHAR();
+      const msg = await GoApp.ExportSniffHAR();
       if (msg && !/取消/.test(msg)) {
         showNotification({ message: msg, type: STATUS_TYPE.SUCCESS });
       }
@@ -408,6 +414,6 @@ export function useSniffActions({
   return {
     httpDissectBusy, rowClassName, contextMenuItems, onRowContextMenu, runHTTPDissect, openDiagnostics,
     batchHTTPDissect, handleContextAction, rowEventHandlers, copyPane, clearData,
-    exportSniffSessions, exportSniffHAR, exportFilteredSessions, importSniffSessions,
+    harExport, exportSniffSessions, exportSniffHAR, exportFilteredSessions, importSniffSessions,
   };
 }

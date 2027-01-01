@@ -10,6 +10,7 @@ mod trace_stats;
 mod usage;
 
 use mercury_capture::CaptureService;
+use mercury_capture::storage::har::HarSelection;
 use mercury_core::Context;
 use rfd::FileDialog;
 use serde_json::{Value, json};
@@ -24,7 +25,11 @@ fn arg(args: &[Value], index: usize) -> Result<&str, String> {
         .ok_or_else(|| format!("第 {} 个参数应为文本", index + 1))
 }
 
-const HAR_EXPORT_METHODS: &[&str] = &["ExportSniffHAR", "ExportRedactedSniffHAR"];
+const HAR_EXPORT_METHODS: &[&str] = &[
+    "ExportSniffHAR",
+    "ExportRedactedSniffHAR",
+    "ExportRedactedSniffHARSelection",
+];
 
 struct Desktop {
     ctx: Context,
@@ -49,7 +54,10 @@ impl Desktop {
 
     async fn call(&self, method: String, args: Vec<Value>) -> Reply {
         if HAR_EXPORT_METHODS.contains(&method.as_str()) {
-            let redacted = method == "ExportRedactedSniffHAR";
+            let selection = (method == "ExportRedactedSniffHARSelection")
+                .then(|| HarSelection::parse(args.first()))
+                .transpose()?;
+            let redacted = selection.is_some() || method == "ExportRedactedSniffHAR";
             let prefix = if redacted {
                 "mercury-redacted-"
             } else {
@@ -74,7 +82,11 @@ impl Desktop {
                 else {
                     return Ok(json!("已取消"));
                 };
-                let n = capture.proxy.export_har(&path, redacted)?;
+                let n = if let Some(selection) = selection {
+                    selection.write(&capture.proxy.store, &path)?
+                } else {
+                    capture.proxy.export_har(&path, redacted)?
+                };
                 Ok(json!(format!("已导出 {n} 条会话到 {}", path.display())))
             })
             .await

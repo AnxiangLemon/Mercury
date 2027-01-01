@@ -4,7 +4,7 @@ import {
   sessionMarks, markRevision, applySniffBatch, historyLoading,
 } from '@/composables/useSniffSessions';
 import { matchSession, sessionProtocol } from '@/utils/sniff';
-import { sameSniffSession } from '@/utils/sniffTraffic';
+import { sameSniffSession, sniffSessionKey } from '@/utils/sniffTraffic';
 
 const hasError = row => Boolean(row.error || Number(row.statusCode) >= 400);
 function sameGroups(a, b) {
@@ -47,9 +47,9 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
   };
 
   const filterCounts = shallowRef({ all: 0 });
-  const matches = () => {
+  const matches = (query = effectiveSearch.value) => {
     const filter = unref(activeFilter) || 'all';
-    const search = String(effectiveSearch.value || '').trim();
+    const search = String(query || '').trim();
     return row => (filter === 'all' && !search) || matchSession(row, filter, search);
   };
   function appendVisible(rows, row) {
@@ -149,6 +149,16 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
     if (pendingRemovals.size) refreshRows(pendingRemovals, true);
     if (pending.size) refreshRows(pending);
     cancelRefresh();
+  }
+  /** 确认导出范围时使用输入框的即时值。暂停期间只纳入已呈现过的行。 */
+  function snapshotFilteredKeys() {
+    flushRows();
+    const include = matches(unref(searchText));
+    const keys = [];
+    for (const row of rendered.values()) {
+      if (include(row)) keys.push(sniffSessionKey(row));
+    }
+    return keys;
   }
   watch(
     () => unref(searchText),
@@ -255,7 +265,7 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
   });
 
   return {
-    prepareSessionFilters, revealSession, containsVisible,
+    prepareSessionFilters, revealSession, containsVisible, snapshotFilteredKeys,
     sessions, followTail, paused, sessionMarks, markRevision, displaySessions, filterCounts,
     togglePause, toggleFollow, sessionNo, setSessionMark, clearSessionMark,
   };

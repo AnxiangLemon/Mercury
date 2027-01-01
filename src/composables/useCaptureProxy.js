@@ -94,7 +94,7 @@ export function useCaptureProxy({
     closeDetail: selection.closeDetail, clearSessionMark: list.clearSessionMark,
     setSessionMark: list.setSessionMark, onRowClick: selection.onRowClick,
     refreshProxyStatus: control.refreshProxyStatus, displaySessions: list.displaySessions,
-    isRunning: control.isRunning,
+    isRunning: control.isRunning, snapshotFilteredKeys: list.snapshotFilteredKeys,
   });
 
   return {
