@@ -473,3 +473,43 @@ test('跨域恢复失败保留实际生效域名和可重试入口，成功后�
   assert.equal(p.followTail.value, true)
   assert.equal(p.searchTarget.value, null)
 })
+
+test('点击退出定位只关闭尚未加载的目标，已加载的详情保留原文', async t => {
+  const p = await setup(t)
+  const late = Promise.withResolvers()
+  const detail = { ...row('a'), requestBody: 'ABC content' }
+  mock.detail = () => late.promise
+  const result = hit('a', 'reqBody', '', 'ABC')
+  const opening = p.openSearchMatch(result)
+  await settle()
+  assert.equal(p.detailLoading.value, true)
+  p.dismissSearch()
+  late.resolve(detail)
+  await opening
+  assert.equal(p.detailVisible.value, false)
+  assert.equal(p.selected.value, null)
+  assert.equal(p.detailLoading.value, false)
+  await p.openSearchMatch(result)
+  assert.equal(p.searchPosition.value.range.start, 0)
+  p.dismissSearch()
+  assert.equal(p.detailVisible.value, true)
+  assert.equal(p.reqBodySource.value, detail.requestBody)
+  assert.equal(p.searchPosition.value.range, undefined)
+})
+
+test('退出在途搜索时不会关闭用户随后打开且仍在加载的另一条会话', async t => {
+  const p = await setup(t, [row('a', 11), row('b', 12)])
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  mock.detail = id => id === 'a' ? first.promise : second.promise
+  const opening = p.openSearchMatch(hit('a', 'reqBody', '', 'ABC'))
+  await settle()
+  const manual = p.onRowClick(row('b', 12))
+  p.dismissSearch()
+  first.resolve({ ...row('a', 11), requestBody: 'ABC' })
+  await opening
+  assert.equal(p.selected.value?.id, 'b')
+  assert.equal(p.detailLoading.value, true)
+  second.resolve({ ...row('b', 12), requestBody: '新会话' })
+  await manual
+  assert.equal(p.reqBodySource.value, '新会话')
+})

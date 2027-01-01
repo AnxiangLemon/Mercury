@@ -23,6 +23,15 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
   const error = ref('')
   let previous
   let generation = 0
+  let pendingDetailKey = null
+
+  // onRowClick 先展示摘要。取消定位会丢弃在途详情，此时不能留下只有摘要的空面板。
+  function cancelPendingDetail() {
+    if (pendingDetailKey && proxy.detailLoading.value && sameSniffSession(pendingDetailKey, proxy.selected.value)) {
+      proxy.closeDetail()
+    }
+    pendingDetailKey = null
+  }
 
   function setHttpPane({ side, tab }) {
     if (!tab) return
@@ -60,6 +69,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
   })
 
   async function openSearchMatch(result) {
+    cancelPendingDetail()
     generation++
     const [side, tab] = panes[result.match.scope] || []
     const hit = { ...result, side, tab }
@@ -86,8 +96,10 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
       // 在加载详情前确定子页，避免定位正文时顺带读取整份原始报文。
       setHttpPane(hit)
       proxy.autoSelectWsTail.value = side !== 'messages'
-      const opened = await proxy.onRowClick(row, { key: sniffSessionKey(row), current })
+      pendingDetailKey = sniffSessionKey(row)
+      const opened = await proxy.onRowClick(row, { key: pendingDetailKey, current })
       if (!current()) return
+      pendingDetailKey = null
       if (opened === false) {
         error.value = replaced.message
         return
@@ -159,6 +171,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
   })
 
   function dismissSearch() {
+    cancelPendingDetail()
     generation++
     proxy.autoSelectWsTail.value = true
     target.value = null
@@ -183,7 +196,7 @@ export function useSniffSearchNavigation(proxy, { activeFilter, searchText, main
         return false
       }
     }
-    if (target.value?.id === selectedId.value) proxy.closeDetail()
+    if (sameSniffSession(target.value, proxy.selected.value)) proxy.closeDetail()
     dismissSearch()
     activeFilter.value = saved.filter
     searchText.value = saved.text
