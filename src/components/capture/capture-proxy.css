@@ -944,6 +944,19 @@
   font-size: var(--sniff-fs, 14px);
   color: var(--editor-text-color);
   background: var(--bg-color);
+  white-space: nowrap;
+}
+
+.sniff-table-compact .el-table-v2__header-cell,
+.sniff-table-compact .el-table-v2__row-cell {
+  padding-inline: 4px;
+}
+
+.sniff-table-v2 .cell-number,
+.sniff-table-v2 .seq-no,
+.sniff-table-v2 .method-tag {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sniff-table-v2 .el-table-v2__header-cell {

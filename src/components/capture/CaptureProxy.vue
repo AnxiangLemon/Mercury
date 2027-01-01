@@ -32,7 +32,8 @@
             <template #default="{ height, width }">
               <el-table-v2
                 ref="tableRef"
-                class="sniff-table sniff-table-v2"
+                :class="compactTable(width) ? 'sniff-table sniff-table-v2 sniff-table-compact' : 'sniff-table sniff-table-v2'"
+                fixed
                 :columns="getTableColumns(width)"
                 :data="displaySessions"
                 :width="width"
@@ -671,6 +672,8 @@ const showPaneCopy = computed(
 );
 
 const PROXY_TABLE_SCROLLBAR = 8;
+const COMPARE_COLUMN_WIDTH = 68;
+const compactTable = width => width < 640 + (compareMode.value ? COMPARE_COLUMN_WIDTH : 0);
 
 /** 去掉 WS 行上可能残留的 title，避免二进制正文弹出系统悬浮预览 */
 function stripWsTitleAttrs(e) {
@@ -739,16 +742,19 @@ function statusCell(rowData) {
 
 /** @returns {import('element-plus').Column[]} */
 function getTableColumns(width) {
-  const tableWidth = Math.max(560, width - PROXY_TABLE_SCROLLBAR);
-  // 固定列：ID / 图标 / 状态 / 方式 / 时间 / 耗时 / 大小；其余给 URL
-  const fixedWidth = 52 + 40 + 56 + 68 + 88 + 70 + 84 + (compareMode.value ? 68 : 0);
-  const urlWidth = Math.max(160, tableWidth - fixedWidth);
+  // 详情占据一半窗口时先收紧间距，宽度再不足就横向滚动，避免把数值和单位挤出行高。
+  const sizes = compactTable(width)
+    ? { seq: 68, icon: 36, status: 44, method: 60, time: 74, duration: 64, size: 70 }
+    : { seq: 68, icon: 40, status: 56, method: 68, time: 88, duration: 70, size: 84 };
+  const fixedWidth = Object.values(sizes).reduce((sum, value) => sum + value, 0)
+    + (compareMode.value ? COMPARE_COLUMN_WIDTH : 0);
+  const urlWidth = Math.max(90, width - PROXY_TABLE_SCROLLBAR - fixedWidth);
 
   return [
     ...(compareMode.value ? [{
       key: 'compare',
       title: '对比',
-      width: 68,
+      width: COMPARE_COLUMN_WIDTH,
       cellRenderer: ({ rowData }) => {
         const chosen = baseline.value?.id === rowData.id;
         const label = chosen ? '取消' : baseline.value ? '对比' : '设基准';
@@ -763,20 +769,22 @@ function getTableColumns(width) {
     {
       key: 'seq',
       title: 'ID',
-      width: 52,
+      width: sizes.seq,
       align: 'left',
       class: 'col-seq',
       headerClass: 'col-seq',
-      cellRenderer: ({ rowData }) =>
-        h('span', { class: 'seq-cell', title: '会话序号（稳定）' }, [
+      cellRenderer: ({ rowData }) => {
+        const number = String(sessionNo(rowData));
+        return h('span', { class: 'seq-cell', title: '会话序号 #' + number }, [
           h('span', { class: ['row-dot', statusDotType(rowData)] }),
-          h('span', { class: 'seq-no' }, String(sessionNo(rowData))),
-        ]),
+          h('span', { class: 'seq-no' }, number),
+        ]);
+      },
     },
     {
       key: 'icon',
       title: '图标',
-      width: 40,
+      width: sizes.icon,
       align: 'center',
       class: 'col-icon',
       headerClass: 'col-icon',
@@ -796,18 +804,18 @@ function getTableColumns(width) {
     {
       key: 'status',
       title: '状态',
-      width: 56,
+      width: sizes.status,
       align: 'center',
       cellRenderer: ({ rowData }) => statusCell(rowData),
     },
     {
       key: 'method',
       title: '方式',
-      width: 68,
+      width: sizes.method,
       cellRenderer: ({ rowData }) =>
         h(
           'span',
-          { class: ['method-tag', String(rowData.method || '').toLowerCase()] },
+          { class: ['method-tag', String(rowData.method || '').toLowerCase()], title: rowData.method },
           rowData.method || '',
         ),
     },
@@ -834,28 +842,32 @@ function getTableColumns(width) {
       key: 'time',
       align: 'right',
       title: '时间',
-      width: 88,
+      width: sizes.time,
       cellRenderer: ({ rowData }) =>
         h('span', { class: 'cell-time' }, formatClock(rowData.timestamp)),
     },
     {
       key: 'duration',
       title: '耗时',
-      width: 70,
+      width: sizes.duration,
       align: 'right',
-      cellRenderer: ({ rowData }) =>
-        h('span', { class: 'cell-number' }, formatDuration(rowData.duration)),
+      cellRenderer: ({ rowData }) => {
+        const text = formatDuration(rowData.duration);
+        return h('span', { class: 'cell-number', title: text }, text);
+      },
     },
     {
       key: 'size',
       title: '大小',
-      width: 84,
+      width: sizes.size,
       align: 'right',
       cellRenderer: ({ rowData }) => {
+        const bytes = formatBytes(rowData.totalSize);
         if (rowData.protocol === 'WebSocket' && rowData.wsMessageCount) {
-          return h('span', { class: 'cell-number', title: formatBytes(rowData.totalSize) }, `${rowData.wsMessageCount}帧`);
+          const frames = `${rowData.wsMessageCount}帧`;
+          return h('span', { class: 'cell-number', title: `${frames} · ${bytes}` }, frames);
         }
-        return h('span', { class: 'cell-number' }, formatBytes(rowData.totalSize));
+        return h('span', { class: 'cell-number', title: bytes }, bytes);
       },
     },
   ];

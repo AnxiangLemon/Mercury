@@ -309,8 +309,42 @@ async function checkSniffHistory() {
   await view.locator('.ws-msg-row').first().click()
   await view.locator('.ws-msg-detail .body-incomplete-banner').waitFor()
   assert.match(await view.locator('.ws-msg-counts').innerText(),/收发 134\s+保留 130\s+截断 1\s+未保存 4/)
-  await view.getByRole('button',{name:'会话对比',exact:true}).click()
-  await view.getByRole('button',{name:'设基准 #1',exact:true}).click()
+  const originalSize = await page.evaluate(()=>({width:innerWidth,height:innerHeight}))
+  const checkNarrowList = async () => {
+    await page.waitForFunction(() => document.querySelector('.sniff-table-v2')?.offsetWidth < 410)
+    const clipped = await view.locator('.sniff-table-v2').evaluate(root => {
+      const cells = root.querySelectorAll('.el-table-v2__header-cell,.cell-number,.cell-time,.sniff-compare-pick')
+      return [...cells].filter(cell => cell.scrollWidth > cell.clientWidth + 1 ||
+        cell.scrollHeight > cell.clientHeight + 1 || cell.offsetHeight > 34 ||
+        cell.offsetWidth > cell.parentElement.clientWidth).map(cell => cell.textContent)
+    })
+    assert.deepEqual(clipped, [], '窄窗口下的表头、数值和对比按钮应完整可见')
+  }
+  try {
+    await page.setViewportSize({width:800,height:600})
+    await checkNarrowList()
+    const list = view.locator('.sniff-table-v2')
+    await list.locator('.el-table-v2__body').hover()
+    await page.mouse.wheel(600,0)
+    await page.waitForFunction(() => {
+      const table = document.querySelector('.sniff-table-v2')
+      const last = table.querySelector('.el-table-v2__header-cell:last-child').getBoundingClientRect()
+      const value = table.querySelector('.el-table-v2__row-cell:last-child').getBoundingClientRect()
+      return last.right <= table.getBoundingClientRect().right + 1 && Math.abs(last.right - value.right) < 2
+    })
+    await page.mouse.wheel(-600,0)
+    await page.waitForFunction(() => {
+      const table = document.querySelector('.sniff-table-v2')
+      return table.querySelector('.seq-cell').getBoundingClientRect().left >= table.getBoundingClientRect().left
+    })
+    await view.getByRole('button',{name:'会话对比',exact:true}).click()
+    const pick = view.getByRole('button',{name:'设基准 #1',exact:true})
+    await pick.waitFor()
+    await checkNarrowList()
+    await pick.click()
+  } finally {
+    await page.setViewportSize(originalSize)
+  }
   await view.getByRole('button',{name:'对比 #2',exact:true}).click()
   const compare = page.locator('.request-compare')
   await compare.locator('[data-metric="requestBytes"]').waitFor()
