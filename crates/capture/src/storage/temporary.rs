@@ -204,7 +204,16 @@ impl CaptureStore {
 
     pub(crate) fn accepts_host(&self, host: &str) -> bool {
         self.temporary.as_ref().is_none_or(|task| {
-            task.host.is_empty() || strip_port(host).trim_end_matches('.') == task.host
+            if task.host.is_empty() {
+                return true;
+            }
+            let host = strip_port(host);
+            let host = host.strip_suffix('.').unwrap_or(&host);
+            host == task.host
+                || (host.contains(':')
+                    && host
+                        .parse::<std::net::Ipv6Addr>()
+                        .is_ok_and(|ip| ip.to_string() == task.host))
         })
     }
 

@@ -403,6 +403,12 @@ impl CaptureManager {
         self.auto_pinned_hosts.read().contains(&clean)
     }
 
+    // Check both the CONNECT authority and, when available, the server name.
+    // The task's narrower host choice must also apply before any TLS inspection.
+    fn allows_decryption(&self, settings: &ActiveSettings, host: &str) -> bool {
+        self.store.accepts_host(host) && settings.should_decrypt(host) && !self.is_auto_pinned(host)
+    }
+
     fn mark_auto_pinned(&self, host: &str) {
         let clean = strip_port(host);
         if !clean.is_empty() {
@@ -1058,9 +1064,7 @@ impl CaptureManager {
         let authority = req.uri().to_string();
         let (target_host, target_port) = split_authority(&authority, 443);
         let settings = self.active_settings();
-        let do_mitm = self.mitm_enabled()
-            && settings.should_decrypt(&target_host)
-            && !self.is_auto_pinned(&target_host);
+        let do_mitm = self.mitm_enabled() && self.allows_decryption(&settings, &target_host);
 
         if !do_mitm {
             let upstream = settings.upstream_for(&target_host, self.port()).cloned();
@@ -1222,8 +1226,7 @@ impl CaptureManager {
         let client_offers_h2 = hello.alpn.iter().any(|p| p == b"h2");
 
         let cur_settings = self.active_settings();
-        let should_mitm =
-            self.mitm_enabled() && cur_settings.should_decrypt(&sni) && !self.is_auto_pinned(&sni);
+        let should_mitm = self.mitm_enabled() && self.allows_decryption(&cur_settings, &sni);
 
         if !should_mitm {
             let up = cur_settings.upstream_for(&sni, self.port()).cloned();
@@ -2534,5 +2537,46 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod task_scope_tests {
+    use super::*;
+    use crate::storage::temporary::TaskLimits;
+
+    #[tokio::test]
+    async fn exact_task_host_narrows_existing_tls_policy_without_changing_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = crate::CaptureService::isolated(Context::new(dir.path().into()));
+        let manager = &service.proxy;
+        let task = |host: &str| {
+            manager
+                .temporary(
+                    "scope",
+                    TaskLimits {
+                        host: host.to_owned(),
+                        max_sessions: 10,
+                        quota: Arc::default(),
+                    },
+                )
+                .unwrap()
+        };
+        // Check policy only, without starting a listener or loading a certificate.
+        let scoped = task("example.invalid");
+        let settings = scoped.active_settings();
+        assert!(scoped.allows_decryption(&settings, "EXAMPLE.invalid."));
+        for other in ["other.invalid", "sub.example.invalid", "example.invalid.."] {
+            assert!(!scoped.allows_decryption(&settings, other));
+            assert!(manager.allows_decryption(&manager.active_settings(), other));
+        }
+        let excluded = compile_settings(manager.settings().bypass_host("example.invalid")).unwrap();
+        assert!(!scoped.allows_decryption(&excluded, "example.invalid"));
+        scoped.mark_auto_pinned("example.invalid");
+        assert!(!scoped.allows_decryption(&settings, "example.invalid"));
+        assert!(manager.allows_decryption(&manager.active_settings(), "example.invalid"));
+        let ipv6 = task("::1");
+        assert!(ipv6.store.accepts_host("[0:0:0:0:0:0:0:1]:443"));
+        assert!(!ipv6.store.accepts_host("[::2]:443"));
     }
 }

@@ -118,11 +118,12 @@
               <label>会话上限（条）<el-input v-model="draft.maxSessions" aria-label="会话上限" placeholder="1–5000" inputmode="numeric" /></label>
               <label>结束后保留摘要（秒）<el-input v-model="draft.cleanupSeconds" aria-label="清理秒数" placeholder="0–86400" inputmode="numeric" /></label>
             </div>
-            <p class="hint">达到时长、条数或 128 MiB 容量上限时自动停止。保留时长设为 0 时，任务结束即删除。</p>
+            <p class="hint">达到时长、条数或 128 MiB 摘要与预览额度时自动停止。保留时长设为 0 时，任务结束即删除。</p>
             <div>
               <el-checkbox v-model="draft.enableMitm" :disabled="!trusted">解密 HTTPS</el-checkbox>
               <p class="hint">{{ trusted ? '仅在获得授权的调试环境中启用。' : '需已受信任的根证书，临时任务不会安装证书。' }}</p>
             </div>
+            <p v-if="draft.hostFilter.trim()" class="hint">只记录指定域名，其他域名仍可转发，HTTPS 仅建隧道。</p>
             <p class="hint">沿用已有上游，不改系统代理，不执行规则、断点或自动解析。</p>
             <div><el-button type="primary" native-type="submit" :loading="action === 'start'" :disabled="!!listError">开始任务</el-button></div>
           </form>
