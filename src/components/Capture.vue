@@ -31,7 +31,15 @@
       </div>
       <div class="workbench-head-right">
         <template v-if="captureView === 'http'">
-          <el-popover placement="bottom-end" :width="304" trigger="click">
+          <el-button
+            class="toolbar-icon-btn capture-health-trigger"
+            size="small"
+            :icon="FirstAidKit"
+            title="抓包诊断"
+            aria-label="抓包诊断"
+            @click="proxyRunDiagnose"
+          />
+          <el-popover ref="proxySettings" placement="bottom-end" :width="304" trigger="click">
             <template #reference>
               <el-button class="toolbar-icon-btn" size="small" :icon="Setting" title="代理设置" />
             </template>
@@ -387,6 +395,12 @@
       </div>
     </div>
 
+    <CaptureHealthPanel
+      v-model="healthOpen"
+      :port="proxyRef?.displayPort"
+      :configured-ssl="proxySslEnabled"
+    />
+
     <DissectorManagerDialog
       v-model:visible="dissectorManagerVisible"
       @changed="onDissectorsChanged"
@@ -451,6 +465,7 @@ import { getPrefSection, patchPrefSection } from '@/utils/preferencesStore';
 import * as GoApp from '@/desktop/api';
 import CaptureProxy from './capture/CaptureProxy.vue';
 import CaptureNic from './capture/CaptureNic.vue';
+import CaptureHealthPanel from './capture/CaptureHealthPanel.vue';
 import DissectorManagerDialog from './capture/DissectorManagerDialog.vue';
 import HttpFilterBar from './capture/HttpFilterBar.vue';
 import { useCommandTarget } from '@/composables/useCommandPalette';
@@ -541,8 +556,11 @@ const proxyRegenerateCert = async () => {
 const proxyOpenCertDir = async () => {
   await proxyApi()?.openCertDir?.();
 };
+const proxySettings = ref(null);
+const healthOpen = ref(false);
 const proxyRunDiagnose = () => {
-  proxyApi()?.runDiagnose?.();
+  proxySettings.value?.hide?.();
+  healthOpen.value = true;
 };
 const proxyClearData = () => {
   proxyApi()?.clearData?.();
@@ -935,4 +953,8 @@ const stopAnalysis = async () => {
   overflow-wrap: anywhere;
 }
 .view-dot.has-warning { background: var(--el-color-warning); }
+@media (max-width: 640px) {
+  /* The same action stays available in the proxy settings popover. */
+  .capture-container .capture-health-trigger { display: none; }
+}
 </style>

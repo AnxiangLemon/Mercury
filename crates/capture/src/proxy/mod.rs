@@ -1,4 +1,5 @@
 mod body;
+mod health;
 mod prefix;
 pub(crate) mod session;
 mod trust;
@@ -83,6 +84,12 @@ pub struct TransparentTarget {
 type BatchCallback = Arc<dyn Fn(Vec<CaptureSummary>) + Send + Sync>;
 type WarnCallback = Arc<dyn Fn(String) + Send + Sync>;
 
+#[derive(Default)]
+struct LastRequest {
+    description: String,
+    latest_at: Option<chrono::DateTime<Utc>>,
+}
+
 pub struct CaptureManager {
     ctx: Context,
     pub store: Arc<CaptureStore>,
@@ -101,7 +108,7 @@ pub struct CaptureManager {
     transparent: AtomicBool,
     mitm_enabled: AtomicBool,
     request_count: AtomicU64,
-    last_request: RwLock<String>,
+    last_request: RwLock<LastRequest>,
     session: Mutex<Option<session::Session>>,
     start_gate: tokio::sync::Mutex<()>,
     stop_epoch: AtomicU64,
@@ -162,7 +169,7 @@ impl CaptureManager {
             transparent: AtomicBool::new(false),
             mitm_enabled: AtomicBool::new(true),
             request_count: AtomicU64::new(0),
-            last_request: RwLock::new(String::new()),
+            last_request: RwLock::default(),
             session: Mutex::new(None),
             start_gate: tokio::sync::Mutex::new(()),
             stop_epoch: AtomicU64::new(0),
@@ -443,7 +450,7 @@ impl CaptureManager {
         }
 
         self.request_count.store(0, Ordering::Relaxed);
-        self.last_request.write().clear();
+        *self.last_request.write() = Default::default();
         let session = session::Session::default();
         *active = Some(session.clone());
         *self.runtime_handle.lock() = tokio::runtime::Handle::try_current().ok();
@@ -647,7 +654,7 @@ impl CaptureManager {
             port: self.port(),
             mitm_enabled: self.mitm_enabled(),
             request_count: self.request_count.load(Ordering::Relaxed),
-            last_request: self.last_request.read().clone(),
+            last_request: self.last_request.read().description.clone(),
             system_proxy_enabled: running && sys.state == "active",
             system_proxy_server: sys.server,
             system_proxy_state: sys.state.to_owned(),
@@ -2053,7 +2060,14 @@ impl CaptureManager {
         {
             Ok(Some(summary)) => {
                 self.request_count.fetch_add(1, Ordering::Relaxed);
-                *self.last_request.write() = format!("{} {}", summary.method, summary.url);
+                let description = format!("{} {}", summary.method, summary.url);
+                {
+                    let mut last = self.last_request.write();
+                    // Older requests can finish later. Preserve the legacy description
+                    // while keeping the most recent request start time for diagnostics.
+                    last.description = description;
+                    last.latest_at = last.latest_at.max(Some(summary.timestamp));
+                }
                 self.enqueue_summary(summary);
                 true
             }

@@ -38,6 +38,7 @@ pub const METHODS: &[&str] = &[
     "StartGlobalRedirect",
     "StopGlobalRedirect",
     "GetGlobalRedirectStatus",
+    "GetCaptureHealth",
     "GetCaptureStatus",
     "DiagnoseHTTPSProxy",
     "RetrySystemProxyRestore",
@@ -406,6 +407,14 @@ impl CaptureService {
                 self.redir
                     .status(self.proxy.is_running(), self.proxy.port())
             )),
+            "GetCaptureHealth" => {
+                let configured_port = u16_arg(args, 0).filter(|&port| port > 0);
+                let proxy = self.proxy.clone();
+                let redir = self.redir.clone();
+                tokio::task::spawn_blocking(move || proxy.health(configured_port, &redir))
+                    .await
+                    .map_err(|_| "抓包诊断暂不可用".to_owned())
+            }
             "GetCaptureStatus" => Ok(json!(self.proxy.status())),
             "DiagnoseHTTPSProxy" => Ok(json!(self.proxy.diagnose_https_proxy())),
             "RetrySystemProxyRestore" => {
@@ -848,6 +857,12 @@ mod lifecycle_tests {
         let running = svc.dispatch("GetCaptureStatus", &[]).await.unwrap();
         assert_eq!(running["systemProxyState"], "active");
         assert_eq!(running["systemProxyEnabled"], true);
+        let health = svc.dispatch("GetCaptureHealth", &[json!(1)]).await.unwrap();
+        assert_eq!(health["port"], port);
+        assert_eq!(health["systemProxyState"], "active");
+        assert_eq!(health["requestCount"], 0);
+        assert!(health["lastRequestAt"].is_null());
+        assert_eq!(health["historyCount"], 1);
         assert!(svc.dispatch("RetrySystemProxyRestore", &[]).await.is_err());
         assert!(
             svc.dispatch("ImportSniffSessionsPath", &[json!(path)])

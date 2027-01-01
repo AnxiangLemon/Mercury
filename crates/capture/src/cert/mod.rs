@@ -92,6 +92,12 @@ pub struct CertManager {
 static CONFIGURED_CERT_DIR: OnceLock<PathBuf> = OnceLock::new();
 static GLOBAL_CERT_MANAGER: Mutex<Option<Arc<CertManager>>> = Mutex::new(None);
 
+/// Diagnostics must never initialize CA storage or generate a new identity.
+pub(crate) fn existing_cert_status() -> Option<CertStatus> {
+    let manager = GLOBAL_CERT_MANAGER.lock().clone()?;
+    Some(manager.status())
+}
+
 /// Bind the global certificate storage directory to the application's isolated data directory.
 /// Safe to call multiple times; the first call before `global_cert_manager()` wins.
 pub fn init_cert_storage_dir(data_dir: &Path) {
