@@ -1,9 +1,24 @@
-import { ref, computed, watch, unref, shallowRef, nextTick, onUnmounted } from 'vue';
+import { ref, watch, unref, shallowRef, shallowReactive, nextTick, onScopeDispose } from 'vue';
 import {
-  sniffSessions, ensureSniffSessionVisible, historyPageRevision, historyRemovalRevision,
+  sniffSessions, ensureSniffSessionVisible, loadedSniffSession, loadedSniffPosition, historyPageRevision, historyDelta,
   sessionMarks, markRevision,
 } from '@/composables/useSniffSessions';
 import { matchSession, sessionProtocol } from '@/utils/sniff';
+
+const hasError = row => Boolean(row.error || Number(row.statusCode) >= 400);
+function sameGroups(a, b) {
+  return a && b && sessionProtocol(a) === sessionProtocol(b) && a.httpVersion === b.httpVersion &&
+    a.contentCategory === b.contentCategory && a.statusClass === b.statusClass && hasError(a) === hasError(b);
+}
+function adjustCounts(counts, row, delta) {
+  counts.all += delta;
+  for (const key of [sessionProtocol(row), row.httpVersion, row.contentCategory, row.statusClass, hasError(row) && 'error']) {
+    if (!key) continue;
+    const n = (counts[key] || 0) + delta;
+    if (n) counts[key] = n;
+    else delete counts[key];
+  }
+}
 
 /** 会话列表：筛选、计数、跟尾/暂停、编号与高亮标记。 */
 export function useSniffList({ searchText, tableRef, activeFilter }) {
@@ -13,8 +28,12 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
   const followTail = ref(true);
   const paused = ref(false);
 
-  /** 用 watch 驱动，避免抓包增量更新时过滤结果不随 sessions 刷新 */
-  const displaySessions = shallowRef([]);
+  // 虚拟表读取数组长度和可见行的下标，只让实际变动的下标触发更新。
+  const displaySessions = shallowRef(shallowReactive([]));
+  const visibleIndex = new Map();
+  const containsVisible = id => visibleIndex.has(id);
+  // 保存最近一次渲染的所有行（含未匹配行），暂停时仍能按旧值扣减删除项。
+  const rendered = new Map();
   /** 搜索防抖：输入框即时响应，列表过滤延迟 150ms */
   const effectiveSearch = ref(String(unref(searchText) || ''));
   let searchTimer = null;
@@ -26,58 +45,110 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
     });
   };
 
-  /** 各筛选 chip 的计数（一次遍历，避免每个 chip 全表扫描） */
   const filterCounts = shallowRef({ all: 0 });
-  const countSessions = (rows) => {
-    const counts = { all: 0 };
-    for (const row of rows || []) {
-      counts.all += 1;
-      const proto = sessionProtocol(row);
-      counts[proto] = (counts[proto] || 0) + 1;
-      if (row.httpVersion) counts[row.httpVersion] = (counts[row.httpVersion] || 0) + 1;
-      if (row.contentCategory) {
-        counts[row.contentCategory] = (counts[row.contentCategory] || 0) + 1;
-      }
-      if (row.statusClass) counts[row.statusClass] = (counts[row.statusClass] || 0) + 1;
-      if (row.error || Number(row.statusCode) >= 400) {
-        counts.error = (counts.error || 0) + 1;
-      }
-    }
-    return counts;
-  };
-
-  let renderedRows = sessions.value;
-  const refreshDisplayNow = (rows = sessions.value) => {
-    renderedRows = rows;
+  const matches = () => {
     const filter = unref(activeFilter) || 'all';
     const search = String(effectiveSearch.value || '').trim();
-    if (filter === 'all' && !search) {
-      // 生成普通数组（行对象仍是响应式），与 el-table-v2 的旧数据形态一致。
-      displaySessions.value = rows.slice();
-    } else {
-      displaySessions.value = rows.filter((row) => matchSession(row, filter, search));
-    }
-    filterCounts.value = countSessions(rows);
-    scrollToLatest();
+    return row => (filter === 'all' && !search) || matchSession(row, filter, search);
   };
+  function appendVisible(rows, row) {
+    visibleIndex.set(row.id, rows.length);
+    rows.push(row);
+  }
+  function project() {
+    visibleIndex.clear();
+    const include = matches();
+    const rows = [];
+    for (const row of rendered.values()) {
+      if (include(row)) appendVisible(rows, row);
+    }
+    displaySessions.value = shallowReactive(rows);
+    scrollToLatest();
+  }
 
-  /** 后端约 50ms 一批，合并成较低的刷新频率，避免每批全表过滤 + 计数。 */
+  // 旧行变为匹配时，只合并当前可见数据和这批新匹配的行，跳过其余未匹配历史。
+  function mergeVisible(added, removed) {
+    const visible = displaySessions.value;
+    const position = row => loadedSniffPosition(row.id);
+    if (added.some((row, i) => i && position(row) < position(added[i - 1]))) {
+      added.sort((a, b) => position(a) - position(b));
+    }
+    if (!removed && (!visible.length || position(visible.at(-1)) < position(added[0]))) {
+      for (const row of added) appendVisible(visible, row);
+    } else {
+      const rows = [];
+      let i = 0;
+      for (const row of visible) {
+        if (!containsVisible(row.id)) continue;
+        while (i < added.length && position(added[i]) < position(row)) appendVisible(rows, added[i++]);
+        appendVisible(rows, row);
+      }
+      while (i < added.length) appendVisible(rows, added[i++]);
+      displaySessions.value = shallowReactive(rows);
+    }
+    scrollToLatest();
+  }
+
+  // 同一刷新间隔只使用每个 ID 的最后一次变化。常见的原位更新和尾部追加
+  // 不复制数组，只有行进入/离开筛选范围或删除时才按原顺序重排可见下标。
   const DISPLAY_REFRESH_INTERVAL = 120;
+  const pending = new Set();
+  const pendingRemovals = new Set();
   let displayRefreshTimer = null;
-  const recomputeDisplaySessions = () => {
+  function cancelRefresh() {
     if (displayRefreshTimer) {
       clearTimeout(displayRefreshTimer);
       displayRefreshTimer = null;
     }
-    refreshDisplayNow();
-  };
-  const scheduleDisplayRefresh = () => {
-    if (paused.value || displayRefreshTimer) return;
-    displayRefreshTimer = setTimeout(() => {
-      displayRefreshTimer = null;
-      if (!paused.value) refreshDisplayNow();
-    }, DISPLAY_REFRESH_INTERVAL);
-  };
+    pending.clear();
+    pendingRemovals.clear();
+  }
+  function recomputeDisplaySessions() {
+    cancelRefresh();
+    rendered.clear();
+    const counts = { all: 0 };
+    for (const row of sessions.value) {
+      rendered.set(row.id, row);
+      adjustCounts(counts, row, 1);
+    }
+    filterCounts.value = counts;
+    project();
+  }
+  function refreshRows(ids, deleting = false) {
+    let counts;
+    let removed = false;
+    const added = [];
+    const visible = displaySessions.value;
+    const include = matches();
+    for (const id of ids) {
+      const before = rendered.get(id);
+      const row = deleting ? undefined : loadedSniffSession(id);
+      if (row === before) continue;
+      if (!sameGroups(before, row)) {
+        counts ??= { ...filterCounts.value };
+        if (before) adjustCounts(counts, before, -1);
+        if (row) adjustCounts(counts, row, 1);
+      }
+      if (row) rendered.set(id, row);
+      else rendered.delete(id);
+      const index = visibleIndex.get(id);
+      if (!row || !include(row)) {
+        if (visibleIndex.delete(id)) removed = true;
+      } else if (index != null) {
+        visible[index] = row;
+      } else {
+        added.push(row);
+      }
+    }
+    if (counts) filterCounts.value = counts;
+    if (removed || added.length) mergeVisible(added, removed);
+  }
+  function flushRows() {
+    // 先移除旧位置，再按新到达的顺序插入。即使同一 ID 再次出现，也不复用旧下标。
+    if (pendingRemovals.size) refreshRows(pendingRemovals, true);
+    if (pending.size) refreshRows(pending);
+    cancelRefresh();
+  }
   watch(
     () => unref(searchText),
     (value) => {
@@ -90,24 +161,31 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
   );
   // 在加载期间排队的增量重放前展示历史快照，暂停时后续新流量仍留在后台。
   watch(historyPageRevision, recomputeDisplaySessions, { flush: 'sync' });
-  watch(
-    [sessions, historyRemovalRevision],
-    ([rows, removal], [, oldRemoval]) => {
-      if (rows === renderedRows) return;
-      if (removal !== oldRemoval && paused.value) {
-        // 只从暂停前的快照移除失效行，不能顺带展示仍在后台到达的新流量。
-        const retained = new Set(rows.map(row => row.id));
-        refreshDisplayNow(renderedRows.filter(row => retained.has(row.id)));
-      } else {
-        scheduleDisplayRefresh();
-      }
-    },
-  );
-  watch(
-    [() => unref(activeFilter), effectiveSearch],
-    recomputeDisplaySessions,
-    { immediate: true },
-  );
+  watch(historyDelta, delta => {
+    if (!delta) return;
+    const { ids, removed } = delta;
+    if (paused.value) {
+      if (removed) refreshRows(ids, true);
+      return;
+    }
+    // 自动补齐也是实时流量。暂停时上面只扣除已失效行，活动时整页更新。
+    if (delta.reconcile) {
+      recomputeDisplaySessions();
+      return;
+    }
+    for (const id of ids) {
+      if (removed) {
+        pending.delete(id);
+        pendingRemovals.add(id);
+      } else pending.add(id);
+    }
+    if (!displayRefreshTimer) displayRefreshTimer = setTimeout(flushRows, DISPLAY_REFRESH_INTERVAL);
+  }, { flush: 'sync' });
+  watch([() => unref(activeFilter), effectiveSearch], () => {
+    flushRows();
+    project();
+  });
+  recomputeDisplaySessions();
 
   /** 滚动到指定会话；暂停或防抖期间也立即刷新列表 */
   const revealSession = async (id) => {
@@ -116,34 +194,29 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
     effectiveSearch.value = String(unref(searchText) || '');
     recomputeDisplaySessions();
     await nextTick();
-    const index = displaySessions.value.findIndex((row) => row.id === id);
+    const index = visibleIndex.get(id);
     if (index >= 0) tableRef.value?.scrollToRow?.(index, 'center');
     return displaySessions.value[index];
   };
 
   const togglePause = () => {
     paused.value = !paused.value;
-    if (!paused.value) recomputeDisplaySessions();
+    if (paused.value) {
+      // 丢弃未展示的实时更新，但保留刷新间隔内已生效的删除。
+      if (pendingRemovals.size) refreshRows(pendingRemovals, true);
+      cancelRefresh();
+    } else recomputeDisplaySessions();
   };
   const toggleFollow = () => {
     followTail.value = !followTail.value;
     if (followTail.value) scrollToLatest();
   };
 
-  /** 按时间排序后的可见列表编号（从上到下递增，与时间一致） */
-  const sessionNoMap = computed(() => {
-    const map = new Map();
-    displaySessions.value.forEach((row, i) => {
-      if (row?.id) map.set(row.id, i + 1);
-    });
-    return map;
-  });
-
   const sessionNo = (row) => {
     if (!row) return '-';
     if (row.seq != null && Number(row.seq) > 0) return row.seq;
-    const n = sessionNoMap.value.get(row.id);
-    return n != null ? n : '-';
+    const index = visibleIndex.get(row.id);
+    return index == null ? '-' : index + 1;
   };
 
   const setSessionMark = (sessionId, colorKey) => {
@@ -160,13 +233,13 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
     markRevision.value += 1;
   };
 
-  onUnmounted(() => {
+  onScopeDispose(() => {
     if (searchTimer) clearTimeout(searchTimer);
-    if (displayRefreshTimer) clearTimeout(displayRefreshTimer);
+    cancelRefresh();
   });
 
   return {
-    revealSession,
+    revealSession, containsVisible,
     sessions, followTail, paused, sessionMarks, markRevision, displaySessions, filterCounts,
     togglePause, toggleFollow, sessionNo, setSessionMark, clearSessionMark,
   };

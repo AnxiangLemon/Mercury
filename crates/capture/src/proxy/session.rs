@@ -47,6 +47,10 @@ impl Session {
         self.tasks.close();
     }
 
+    pub fn draining(&self) -> bool {
+        self.cancel.is_cancelled() && !self.tasks.is_empty()
+    }
+
     pub async fn drain(&self) -> Result<(), String> {
         tokio::time::timeout(Duration::from_secs(5), self.tasks.wait())
             .await
@@ -108,7 +112,9 @@ mod tests {
             .await;
         });
         wait.await.unwrap();
+        assert!(!run.draining());
         run.stop();
+        assert!(run.draining());
         assert!(
             tokio::time::timeout(Duration::from_millis(30), run.drain())
                 .await
@@ -116,6 +122,7 @@ mod tests {
         );
         release.send(()).unwrap();
         run.drain().await.unwrap();
+        assert!(!run.draining());
     }
 
     #[tokio::test]

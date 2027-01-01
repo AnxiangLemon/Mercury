@@ -14,7 +14,7 @@ const props = defineProps({
   dormant: Boolean,
   note: { type: String, default: '' },
   truncated: Boolean,
-  /** 当前 text 只是预览，完整正文需点按钮按需加载 */
+  /** 当前 text 只是预览，剩余已保留的字节需要按需加载 */
   preview: Boolean,
   bodySize: { type: Number, default: 0 },
 })
@@ -77,6 +77,12 @@ function processBody() {
 }
 
 const captureTruncated = computed(() => props.truncated || isTruncatedBody(props.text))
+const availableBody = computed(() => captureTruncated.value ? '已保留部分' : '完整正文')
+const copyHint = computed(() => {
+  if (props.mode === 'text' && props.preview) return `加载${availableBody.value}后可复制`
+  if (captureTruncated.value) return '复制已保留部分'
+  return props.mode === 'hex' ? '复制十六进制正文' : '复制正文'
+})
 watch([() => props.text, () => props.preview, () => props.dormant], ([text, preview, dormant]) => {
   if (dormant) {
     savedPosition ??= { top: scrollRef.value?.scrollTop || 0, left: scrollRef.value?.scrollLeft || 0 }
@@ -196,8 +202,8 @@ onUnmounted(stopWorker)
           :class="{ active: searchVisible }"
           :aria-pressed="searchVisible"
           :disabled="preview"
-          :aria-label="preview ? '加载完整正文后可搜索' : '搜索正文'"
-          :title="preview ? '加载完整正文后可搜索' : '搜索正文（Ctrl+F）'"
+          :aria-label="preview ? `加载${availableBody}后可搜索` : '搜索正文'"
+          :title="preview ? `加载${availableBody}后可搜索` : '搜索正文（Ctrl+F）'"
           @click="searchVisible ? closeSearch() : openSearch()"
         >
           <el-icon :size="14"><Search /></el-icon>
@@ -206,8 +212,8 @@ onUnmounted(stopWorker)
           type="button"
           class="reader-icon-btn"
           :disabled="mode === 'hex' ? !hex : (preview || !text)"
-          :aria-label="preview ? '加载完整正文后可复制' : '复制正文'"
-          :title="preview ? '加载完整正文后可复制' : '复制完整原始正文'"
+          :aria-label="copyHint"
+          :title="copyHint"
           @click="copyText(mode === 'hex' ? hex : text)"
         >
           <el-icon :size="14"><CopyDocument /></el-icon>
@@ -218,10 +224,10 @@ onUnmounted(stopWorker)
     <div v-if="preview && mode === 'text'" class="body-reader-preview" role="status">
       <el-icon :size="13"><InfoFilled /></el-icon>
       <span>
-        当前仅显示正文预览<template v-if="bodySize">（完整正文 {{ formatBytes(bodySize) }}）</template>。
+        当前仅显示正文预览<template v-if="bodySize">（传输大小 {{ formatBytes(bodySize) }}）</template>。
       </span>
       <el-button text size="small" type="primary" :loading="loading" @click="emit('load')">
-        加载完整正文
+        加载{{ availableBody }}
       </el-button>
     </div>
     <div v-if="captureTruncated" class="body-reader-truncated" role="status">

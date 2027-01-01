@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Default local MITM proxy port.
 pub const DEFAULT_PROXY_PORT: u16 = 8888;
@@ -38,6 +38,26 @@ pub struct WsFrame {
     pub truncated: bool,
     #[serde(skip)]
     pub content_raw: Vec<u8>,
+}
+
+/// Payload counters retained even when the non-blocking writer is saturated.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WsDropped {
+    pub count: usize,
+    pub request_bytes: usize,
+    pub response_bytes: usize,
+    pub truncated: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WsPage {
+    pub frames: Vec<WsFrame>,
+    pub first_index: Option<usize>,
+    pub last_index: Option<usize>,
+    pub has_more: bool,
+    pub reset: bool,
+    pub summary: CaptureSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -93,9 +113,23 @@ pub struct DissectPatch {
     pub frames: Option<Vec<DissectFrameView>>,
 }
 
+/// Disjoint proxy-observed phases in milliseconds. A missing timing record
+/// means the phases were not observed (e.g. an older snapshot or a tunnel).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureTimings {
+    pub blocked: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<i64>,
+    pub send: i64,
+    pub wait: i64,
+    pub receive: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureRequest {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub revision: u64,
     pub id: String,
     pub seq: i64,
     pub method: String,
@@ -129,6 +163,16 @@ pub struct CaptureRequest {
     pub request_body_truncated: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub response_body_truncated: bool,
+    // Content-Encoding describes the wire representation, even when we store
+    // decoded bytes. Never infer a second encoding from a decoded payload.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub request_body_decoded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub response_body_decoded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub request_body_decode_failed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub response_body_decode_failed: bool,
     #[serde(default)]
     pub request_raw: String,
     #[serde(default)]
@@ -142,6 +186,8 @@ pub struct CaptureRequest {
     pub content_category: String,
     pub timestamp: DateTime<Utc>,
     pub duration: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<CaptureTimings>,
     #[serde(default)]
     pub tunneled: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -157,8 +203,14 @@ pub struct CaptureRequest {
     #[serde(default)]
     pub streaming: bool,
     pub total_size: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ws_messages: Vec<WsFrame>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub ws_messages: VecDeque<WsFrame>,
+    #[serde(skip)]
+    pub ws_retained_bytes: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ws_truncated_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ws_dropped_count: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub ws_message_count: usize,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -221,6 +273,10 @@ impl Default for CaptureRequest {
             response_body_lazy: false,
             request_body_truncated: false,
             response_body_truncated: false,
+            request_body_decoded: false,
+            response_body_decoded: false,
+            request_body_decode_failed: false,
+            response_body_decode_failed: false,
             request_raw: String::new(),
             response_raw: String::new(),
             status_code: 0,
@@ -229,6 +285,7 @@ impl Default for CaptureRequest {
             content_category: String::new(),
             timestamp: Utc::now(),
             duration: 0,
+            timings: None,
             tunneled: false,
             error: String::new(),
             server_ip: String::new(),
@@ -238,7 +295,11 @@ impl Default for CaptureRequest {
             response_size: 0,
             streaming: false,
             total_size: 0,
-            ws_messages: Vec::new(),
+            revision: 0,
+            ws_messages: VecDeque::new(),
+            ws_retained_bytes: 0,
+            ws_truncated_count: 0,
+            ws_dropped_count: 0,
             ws_message_count: 0,
             ws_revision: 0,
             dissect_status: String::new(),
@@ -262,6 +323,7 @@ impl Default for CaptureRequest {
 impl CaptureRequest {
     pub fn to_summary(&self) -> CaptureSummary {
         CaptureSummary {
+            revision: self.revision,
             id: self.id.clone(),
             seq: self.seq,
             method: self.method.clone(),
@@ -289,6 +351,9 @@ impl CaptureRequest {
             request_body_binary: self.request_body_binary,
             response_body_binary: self.response_body_binary,
             ws_message_count: self.ws_message_count,
+            ws_retained_count: self.ws_messages.len(),
+            ws_truncated_count: self.ws_truncated_count,
+            ws_dropped_count: self.ws_dropped_count,
             ws_revision: self.ws_revision,
             dissect_status: self.dissect_status.clone(),
             dissector_id: self.dissector_id.clone(),
@@ -300,6 +365,17 @@ impl CaptureRequest {
     }
 
     pub fn estimate_stored_bytes(&self) -> i64 {
+        self.stored_bytes_with_ws(self.ws_bytes())
+    }
+
+    pub(crate) fn ws_bytes(&self) -> usize {
+        self.ws_messages
+            .iter()
+            .map(WsFrame::retained_bytes)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    pub(crate) fn stored_bytes_with_ws(&self, ws_bytes: usize) -> i64 {
         // Charge the retained body once, even when a large transfer is truncated.
         let response = if self.resp_body_file.is_some() {
             0
@@ -308,10 +384,14 @@ impl CaptureRequest {
         } else {
             self.resp_body_raw.len()
         };
-        self.estimate_with_response(response)
+        self.stored_bytes_with_parts(response, ws_bytes)
     }
 
     pub(crate) fn estimate_with_response(&self, response_bytes: usize) -> i64 {
+        self.stored_bytes_with_parts(response_bytes, self.ws_bytes())
+    }
+
+    fn stored_bytes_with_parts(&self, response_bytes: usize, ws_bytes: usize) -> i64 {
         let mut n = self.body_file_bytes;
         if self.req_body_file.is_none() {
             n = n.saturating_add(if self.req_body_raw.is_empty() {
@@ -321,15 +401,13 @@ impl CaptureRequest {
             });
         }
         n = n.saturating_add(response_bytes);
-        for m in &self.ws_messages {
-            n = n.saturating_add(m.retained_bytes());
-        }
+        n = n.saturating_add(ws_bytes);
         i64::try_from(n).unwrap_or(i64::MAX).max(256)
     }
 }
 
 impl WsFrame {
-    fn retained_bytes(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         if self.content_raw.is_empty() {
             self.text.len().max(self.content_hex.len() / 2)
         } else {
@@ -341,6 +419,8 @@ impl WsFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureSummary {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub revision: u64,
     pub id: String,
     pub seq: i64,
     pub method: String,
@@ -374,6 +454,12 @@ pub struct CaptureSummary {
     pub response_body_binary: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub ws_message_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ws_retained_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ws_truncated_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ws_dropped_count: usize,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ws_revision: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -393,6 +479,8 @@ pub struct CaptureSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapturePage {
+    #[serde(default)]
+    pub revision: u64,
     pub items: Vec<CaptureSummary>,
     pub has_more: bool,
     pub next_before: i64,
@@ -410,6 +498,10 @@ pub struct CapturePartChunk {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureStatus {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub draining: bool,
     pub running: bool,
     pub port: u16,
     pub mitm_enabled: bool,
@@ -417,6 +509,10 @@ pub struct CaptureStatus {
     pub last_request: String,
     pub system_proxy_enabled: bool,
     pub system_proxy_server: String,
+    #[serde(default)]
+    pub system_proxy_state: String,
+    #[serde(default)]
+    pub system_proxy_message: String,
     pub transparent_mode: bool,
     pub win_http_sync_limited: bool,
     pub host: String,

@@ -1,9 +1,12 @@
-import { ref } from 'vue';
+import { ref, shallowRef, triggerRef } from 'vue';
 import { toastError } from '@/utils/notification';
 import * as GoApp from '@/desktop/api';
 
-/** 跨工作台切换保留的已加载会话，按页合并本地历史和新增摘要。 */
-export const sniffSessions = ref([]);
+/** 已加载会话跨工作台保留。摘要整行替换，增量只通知一次，不深层代理。 */
+export const sniffSessions = shallowRef([]);
+// 实时变动和自动补齐只通知 ID。主动翻页、清空等由 historyPageRevision 通知。
+export const historyDelta = shallowRef(null);
+export const captureRevision = ref(null);
 export const historyHost = ref('');
 export const historyLoading = ref(false);
 export const historyHasMore = ref(false);
@@ -26,8 +29,23 @@ function removeMarks(ids) {
 
 const pageSize = 500;
 let nextBefore = 0;
-/** id -> sniffSessions 下标，增量 upsert 时避免每批重建整张 Map */
+/** id -> 绝对位置。滚动淘汰队首时只推进起点，避免重建全部位置。 */
 const sniffSessionIndex = new Map();
+let firstPosition = 0;
+
+export function loadedSniffPosition(id) {
+  const position = sniffSessionIndex.get(id);
+  return position == null ? -1 : position - firstPosition;
+}
+
+export function loadedSniffSession(id) {
+  return sniffSessions.value[loadedSniffPosition(id)];
+}
+
+// 与后端 get_page 的 eq_ignore_ascii_case 一致，保留原域名供界面和查询使用。
+function hostKey(host) {
+  return typeof host === 'string' ? host.replace(/[A-Z]/g, ch => ch.toLowerCase()) : '';
+}
 
 function sessionTime(row) {
   const t = row?.timestamp;
@@ -50,6 +68,7 @@ function sortSessions(list) {
 
 function rebuildIndex(list) {
   sniffSessionIndex.clear();
+  firstPosition = 0;
   for (let i = 0; i < list.length; i += 1) {
     if (list[i]?.id) sniffSessionIndex.set(list[i].id, i);
   }
@@ -57,56 +76,99 @@ function rebuildIndex(list) {
 
 /** 快照加载代次：每次加载/清空自增，旧快照返回后不再覆盖新状态 */
 let loadSeq = 0;
+export function snapshotGeneration() { return loadSeq; }
 /** 当前有效快照的序号；非 0 表示有加载在途，增量先入队等快照落地后重放 */
 let activeLoadSeq = 0;
 let pendingOps = [];
+let pendingBatch = null;
+
+function queueOperation(op) {
+  // 删除或局部修改是顺序边界，不能跨过去合并同一 ID 的更新。
+  pendingBatch = null;
+  pendingOps.push(op);
+}
 
 function flushPendingOps() {
   if (pendingOps.length === 0) return;
   const ops = pendingOps;
   pendingOps = [];
+  pendingBatch = null;
   for (const op of ops) op();
 }
 
 // 以序号游标分页，未提交的事件在快照提交后重放。翻页不应覆盖更新过的行。
-export async function loadSniffSessionsFromBackend({ earlier = false, all = false, host = historyHost.value } = {}) {
+export async function loadSniffSessionsFromBackend({
+  earlier = false, all = false, host = historyHost.value, preserveRange = false, reconcile = false,
+} = {}) {
   if (earlier && (!historyHasMore.value || historyLoading.value)) return;
   const seq = ++loadSeq;
   activeLoadSeq = seq;
   historyLoading.value = true;
   const selectedHost = host.trim();
+  const sameHost = hostKey(selectedHost) === hostKey(historyHost.value);
+  // 停机快照包含此前所有增量。先合并在途旧快照排队的操作，避免回放时覆盖终态。
+  const settling = (preserveRange || reconcile) && !earlier && sameHost;
+  if (settling) flushPendingOps();
+  // 尾批可能带来新会话。保留旧分页边界，不能只按行数回读而挤掉最早的会话。
+  const floor = settling && nextBefore
+    ? sniffSessions.value.reduce((n, row) => row.seq > 0 ? Math.min(n, row.seq) : n, nextBefore)
+    : 0;
   const rows = new Map();
   let cursor = earlier ? nextBefore : 0;
+  let revision = null;
   // 切回工作台时保留用户展开的历史范围。
-  const requested = earlier || selectedHost !== historyHost.value ? pageSize : Math.max(pageSize, sniffSessions.value.length);
+  const requested = earlier || !sameHost ? pageSize : Math.max(pageSize, sniffSessions.value.length);
   try {
     for (;;) {
       const page = await GoApp.GetCapturePage(cursor, pageSize, selectedHost);
       if (seq !== loadSeq) return;
-      for (const item of page.items) rows.set(item.id, item);
+      // 从第一页的版本开始追补，后续分页期间发生的变更不能被跳过。
+      if (!cursor && Number.isSafeInteger(page.revision) && page.revision >= 0) revision = page.revision;
+      for (const item of page.items) {
+        if (!floor || item.seq >= floor) rows.set(item.id, item);
+      }
       if (page.hasMore && (!page.nextBefore || (cursor && page.nextBefore >= cursor))) {
         throw new Error('分页游标没有前进');
       }
       cursor = page.hasMore ? page.nextBefore : 0;
-      if (!cursor || (!all && rows.size >= requested)) break;
+      if (floor && page.items.some(item => item.seq < floor)) {
+        cursor = floor;
+        break;
+      }
+      if (!cursor || (!settling && !all && rows.size >= requested) || (floor && cursor === floor)) break;
     }
     if (earlier) {
       for (const row of sniffSessions.value) rows.set(row.id, row);
+    }
+    // 自动补齐覆盖原有加载范围，未返回的旧 ID 已失效。不能清掉其他域名/页的标记。
+    const removed = reconcile && settling ? new Set() : null;
+    if (removed) {
+      for (const id of sniffSessionIndex.keys()) {
+        if (!rows.has(id)) removed.add(id);
+      }
     }
     nextBefore = cursor;
     historyHasMore.value = cursor > 0;
     historyHost.value = selectedHost;
     sniffSessions.value = sortSessions(Array.from(rows.values()));
     rebuildIndex(sniffSessions.value);
-    historyPageRevision.value += 1;
+    if (!earlier) captureRevision.value = revision;
+    if (removed) {
+      removeMarks(removed);
+      if (removed.size) historyRemovalRevision.value += 1;
+      historyDelta.value = { ids: removed, removed: removed.size > 0, reconcile: true };
+    } else {
+      historyDelta.value = null;
+      historyPageRevision.value += 1;
+    }
     return true;
   } catch (e) {
     if (seq === loadSeq) toastError('读取会话历史失败，' + (e?.message || String(e)));
   } finally {
     if (seq === loadSeq) {
-      historyLoading.value = false;
       activeLoadSeq = 0;
       flushPendingOps();
+      historyLoading.value = false;
     }
   }
 }
@@ -122,25 +184,38 @@ export async function ensureSniffSessionVisible(id) {
     if (seq === loadSeq && !sniffSessionIndex.has(id)) {
       sniffSessions.value = sortSessions([...sniffSessions.value, row]);
       rebuildIndex(sniffSessions.value);
+      historyPageRevision.value += 1;
     }
   } catch (e) {
     if (seq === loadSeq) toastError(e?.message || String(e));
   }
 }
 
+function removeRows(ids) {
+  removeMarks(ids);
+  const removed = new Set(ids.filter(id => sniffSessionIndex.has(id)));
+  if (!removed.size) return false;
+  const rows = sniffSessions.value;
+  let prefix = 0;
+  while (prefix < rows.length && removed.has(rows[prefix].id)) prefix++;
+  if (prefix === removed.size) {
+    for (const id of removed) sniffSessionIndex.delete(id);
+    firstPosition += prefix;
+    rows.splice(0, prefix);
+    triggerRef(sniffSessions);
+  } else {
+    sniffSessions.value = rows.filter(row => !removed.has(row.id));
+    rebuildIndex(sniffSessions.value);
+  }
+  historyRemovalRevision.value += 1;
+  historyDelta.value = { ids: removed, removed: true };
+  return true;
+}
+
 export function removePrunedSessions(ids) {
   if (!Array.isArray(ids) || !ids.length) return;
-  const removed = new Set(ids);
-  const apply = () => {
-    removeMarks(removed);
-    const rows = sniffSessions.value.filter(row => !removed.has(row.id));
-    if (rows.length === sniffSessions.value.length) return;
-    sniffSessions.value = rows;
-    rebuildIndex(rows);
-    historyRemovalRevision.value += 1;
-  };
-  if (activeLoadSeq) pendingOps.push(apply);
-  else apply();
+  if (activeLoadSeq) queueOperation(() => removeRows(ids));
+  else removeRows(ids);
 }
 
 export function clearSniffSessions() {
@@ -148,48 +223,65 @@ export function clearSniffSessions() {
   loadSeq += 1;
   activeLoadSeq = 0;
   pendingOps = [];
+  pendingBatch = null;
+  captureRevision.value = null;
+  historyDelta.value = null;
   historyHasMore.value = false;
   historyLoading.value = false;
   historyHost.value = '';
   nextBefore = 0;
   sniffSessions.value = [];
   sniffSessionIndex.clear();
+  firstPosition = 0;
   sessionMarks.value = {};
   markRevision.value += 1;
   historyPageRevision.value += 1;
 }
 
-function removeSniffSessionNow(id) {
-  removeMarks([id]);
-  const idx = sniffSessionIndex.get(id);
-  if (idx == null) return false;
-  const next = sniffSessions.value.slice();
-  next.splice(idx, 1);
-  sniffSessions.value = next;
-  rebuildIndex(next);
-  historyRemovalRevision.value += 1;
-  return true;
-}
-
 export function removeSniffSession(id) {
   if (activeLoadSeq !== 0) {
-    pendingOps.push(() => removeSniffSessionNow(id));
+    queueOperation(() => removeRows([id]));
     return true;
   }
-  return removeSniffSessionNow(id);
+  return removeRows([id]);
+}
+
+export function patchLoadedSniffSession(id, patch) {
+  const apply = () => {
+    const row = loadedSniffSession(id);
+    if (row) applySniffBatchNow([{ ...patch, id, host: row.host }]);
+  };
+  if (activeLoadSeq) queueOperation(apply);
+  else apply();
+}
+
+// 新后端投递带版本的完整摘要，序列化时会省略已清空的 error 等字段。
+// 旧事件和本地解析补丁只有部分字段，继续合并保留原值。
+function mergeSummary(previous, row) {
+  return !previous || row.revision > 0 ? row : { ...previous, ...row };
 }
 
 /**
  * 增量应用一批摘要：已有记录原位更新，新记录追加。
- * 返回是否发生变更；不排序，顺序由首次到达/加载时的 seq 决定。
+ * 返回是否接收；同版本可用于校准已打开的详情，但不触发列表刷新。
+ * 不排序，顺序由首次到达/加载时的 seq 决定。
  * 快照加载期间入队，返回 true 表示已接收，载入完成后按序重放。
  */
 export function applySniffBatch(batch) {
   if (!Array.isArray(batch) || batch.length === 0) return false;
   if (activeLoadSeq !== 0) {
     if (!batch.some((session) => session?.id)) return false;
-    const queued = batch.slice();
-    pendingOps.push(() => applySniffBatchNow(queued));
+    if (!pendingBatch) {
+      const rows = new Map();
+      pendingOps.push(() => applySniffBatchNow(rows.values()));
+      pendingBatch = rows;
+    }
+    for (const row of batch) {
+      if (!row?.id) continue;
+      const previous = pendingBatch.get(row.id);
+      if (row.revision > 0 && row.revision < previous?.revision) continue;
+      pendingBatch.set(row.id, mergeSummary(previous, row));
+    }
     return true;
   }
   return applySniffBatchNow(batch);
@@ -197,20 +289,30 @@ export function applySniffBatch(batch) {
 
 function applySniffBatchNow(batch) {
   const current = sniffSessions.value;
-  let next = null;
+  const filterHost = hostKey(historyHost.value);
+  let accepted = false;
+  const changed = new Set();
   for (const session of batch) {
-    if (!session?.id || (historyHost.value && session.host !== historyHost.value)) continue;
-    const idx = sniffSessionIndex.get(session.id);
-    if (idx == null) {
-      if (!next) next = current.slice();
-      sniffSessionIndex.set(session.id, next.length);
-      next.push(session);
+    if (!session?.id || (filterHost && hostKey(session.host) !== filterHost)) continue;
+    const position = sniffSessionIndex.get(session.id);
+    if (position == null) {
+      sniffSessionIndex.set(session.id, firstPosition + current.length);
+      current.push(session);
     } else {
-      if (!next) next = current.slice();
-      next[idx] = { ...next[idx], ...session };
+      const idx = position - firstPosition;
+      const previous = current[idx];
+      if (session.revision > 0 && session.revision < previous.revision) continue;
+      accepted = true;
+      if (session === previous || (session.revision > 0 && session.revision === previous.revision)) continue;
+      if (!session.revision && Object.keys(session).every(key => Object.is(session[key], previous[key]))) continue;
+      current[idx] = mergeSummary(previous, session);
     }
+    accepted = true;
+    changed.add(session.id);
   }
-  if (!next) return false;
-  sniffSessions.value = next;
-  return true;
+  if (changed.size) {
+    triggerRef(sniffSessions);
+    historyDelta.value = { ids: changed, removed: false };
+  }
+  return accepted;
 }

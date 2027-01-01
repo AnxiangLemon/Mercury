@@ -37,7 +37,7 @@ export function useCaptureProxy({
   const selectedWsIndex = ref(-1);
   const wsViewMode = ref('text');
 
-  const control = useSniffProxyControl({ applySessionBatch: (...args) => selection.applySessionBatch(...args) });
+  const control = useSniffProxyControl({ selectedId, applySessionBatch: (...args) => selection.applySessionBatch(...args) });
   const list = useSniffList({ searchText, tableRef, activeFilter });
   const parts = useSniffDetailParts({ selectedId });
   const view = useSniffDetailView({
@@ -58,6 +58,7 @@ export function useCaptureProxy({
     reqBodyExpanded: view.reqBodyExpanded, resBodyExpanded: view.resBodyExpanded,
     syncBodyViewModes: view.syncBodyViewModes, resTab, showResRawTab: view.showResRawTab,
     initSideDetailWidth: resize.initSideDetailWidth, displaySessions: list.displaySessions,
+    containsVisible: list.containsVisible,
   });
   // 保留会话、选区和用户设置。只释放可以从本地数据重新读取的派生缓存。
   let idleTimer;

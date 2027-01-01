@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_SEARCH_HITS: usize = 2000;
 const DEFAULT_HIT_LIMIT: usize = 500;
+pub(crate) const MAX_DECODED_BODY_BYTES: usize = 32 << 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -313,12 +314,28 @@ fn search_body(
     if raw.is_empty() {
         return Ok(None);
     }
-    let headers = if response {
-        &req.response_headers
+    // Stored captures preserve the original headers even after decoding.
+    // Older snapshots may still carry complete content-encoded wire bytes.
+    let (headers, try_decode) = if response {
+        (
+            &req.response_headers,
+            !req.response_body_decoded
+                && !req.response_body_truncated
+                && !req.response_body_decode_failed,
+        )
     } else {
-        &req.headers
+        (
+            &req.headers,
+            !req.request_body_decoded
+                && !req.request_body_truncated
+                && !req.request_body_decode_failed,
+        )
     };
-    let decoded = maybe_decompress_for_search(&raw, headers);
+    let decoded = if try_decode {
+        maybe_decompress_for_search(&raw, headers)
+    } else {
+        None
+    };
     let target = decoded.as_deref().unwrap_or(&raw);
     let scope = if response { "respBody" } else { "reqBody" };
     Ok(matcher
@@ -333,53 +350,74 @@ pub(crate) fn decode_for_edit(
     headers: &BTreeMap<String, String>,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
+    match decode_limited(raw, headers, limit)? {
+        Some((_, true)) => Err("解压正文超过编辑上限".into()),
+        Some((decoded, false)) => Ok(decoded),
+        None if raw.len() <= limit => Ok(raw.to_vec()),
+        None => Err("正文超过编辑上限".into()),
+    }
+}
+
+/// None means identity. The flag reports whether the decoded prefix is incomplete.
+pub(crate) fn decode_for_capture(
+    raw: &[u8],
+    headers: &BTreeMap<String, String>,
+) -> Result<Option<(Vec<u8>, bool)>, String> {
+    decode_limited(raw, headers, MAX_DECODED_BODY_BYTES)
+}
+
+fn decode_limited(
+    raw: &[u8],
+    headers: &BTreeMap<String, String>,
+    limit: usize,
+) -> Result<Option<(Vec<u8>, bool)>, String> {
     let mut encodings = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
         .map(|(_, v)| v.trim().to_ascii_lowercase());
-    let encoding = encodings.next().unwrap_or_else(|| "identity".to_owned());
+    let Some(encoding) = encodings.next() else {
+        return Ok(None);
+    };
     if encodings.next().is_some() || encoding.contains(',') {
-        return Err("不支持组合内容编码，已跳过正文编辑".into());
+        return Err("不支持组合内容编码".into());
     }
-    let read_complete = |reader: &mut dyn Read| -> Result<Vec<u8>, String> {
+    let read_prefix = |reader: &mut dyn Read| -> Result<(Vec<u8>, bool), String> {
         let mut decoded = Vec::new();
         reader
             .take(limit as u64)
             .read_to_end(&mut decoded)
             .map_err(|e| format!("正文解压失败：{e}"))?;
-        // Force the decoder to consume its trailer even at the exact limit.
-        if reader
+        // Probe one byte separately so an exact fit still checks the trailer,
+        // without growing the full output allocation for the extra byte.
+        let truncated = reader
             .read(&mut [0])
             .map_err(|e| format!("正文解压失败：{e}"))?
-            != 0
-        {
-            return Err("解压正文超过编辑上限".into());
-        }
-        Ok(decoded)
+            != 0;
+        Ok((decoded, truncated))
     };
-    match encoding.as_str() {
-        "identity" if raw.len() <= limit => Ok(raw.to_vec()),
-        "identity" => Err("正文超过编辑上限".into()),
-        "gzip" | "x-gzip" => read_complete(&mut flate2::read::MultiGzDecoder::new(raw)),
+    let decoded = match encoding.as_str() {
+        "identity" => return Ok(None),
+        "gzip" | "x-gzip" => read_prefix(&mut flate2::read::MultiGzDecoder::new(raw))?,
         "br" => {
             let mut reader = brotli::Decompressor::new(raw, 4096);
-            let decoded = read_complete(&mut reader)?;
-            if !reader.get_ref().is_empty() || reader.read(&mut [0]).is_err() {
+            let (decoded, truncated) = read_prefix(&mut reader)?;
+            if !truncated && (!reader.get_ref().is_empty() || reader.read(&mut [0]).is_err()) {
                 return Err("Brotli 正文尾部数据异常".into());
             }
-            Ok(decoded)
+            (decoded, truncated)
         }
         "zstd" => {
             let mut reader = zstd::stream::Decoder::new(raw).map_err(|e| e.to_string())?;
             reader.window_log_max(25).map_err(|e| e.to_string())?;
-            read_complete(&mut reader)
+            read_prefix(&mut reader)?
         }
-        "deflate" => decode_deflate_for_edit(raw, limit),
-        _ => Err("不支持此内容编码，已跳过正文编辑".into()),
-    }
+        "deflate" => decode_deflate(raw, limit)?,
+        _ => return Err("不支持此内容编码".into()),
+    };
+    Ok(Some(decoded))
 }
 
-fn decode_deflate_for_edit(raw: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+fn decode_deflate(raw: &[u8], limit: usize) -> Result<(Vec<u8>, bool), String> {
     // Accept the legacy raw variant too, but never retry a broken zlib trailer
     // as raw deflate. The Read adapter alone can report EOF on a partial stream.
     let zlib = raw.len() >= 2
@@ -391,12 +429,19 @@ fn decode_deflate_for_edit(raw: &[u8], limit: usize) -> Result<Vec<u8>, String> 
     let mut out = Vec::new();
     loop {
         let offset = decoder.total_in() as usize;
+        let remaining = limit - out.len();
+        let probe = buf.len().min(remaining.saturating_add(1));
         let status = decoder
-            .decompress(&raw[offset..], &mut buf, flate2::FlushDecompress::None)
+            .decompress(
+                &raw[offset..],
+                &mut buf[..probe],
+                flate2::FlushDecompress::None,
+            )
             .map_err(|e| format!("正文解压失败：{e}"))?;
         let len = decoder.total_out() as usize;
         if len > limit {
-            return Err("解压正文超过编辑上限".into());
+            out.extend_from_slice(&buf[..remaining]);
+            return Ok((out, true));
         }
         if len == out.len()
             && decoder.total_in() as usize == offset
@@ -409,7 +454,7 @@ fn decode_deflate_for_edit(raw: &[u8], limit: usize) -> Result<Vec<u8>, String> 
             if decoder.total_in() as usize != raw.len() {
                 return Err("Deflate 正文尾部数据异常".into());
             }
-            return Ok(out);
+            return Ok((out, false));
         }
     }
 }
@@ -418,39 +463,9 @@ pub fn maybe_decompress_for_search(
     raw: &[u8],
     headers: &BTreeMap<String, String>,
 ) -> Option<Vec<u8>> {
-    let ce = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, v)| v.to_ascii_lowercase())?;
-    let max_out = 32 << 20;
-    if ce.contains("gzip") {
-        let mut dec = flate2::read::GzDecoder::new(raw).take(max_out as u64);
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out).ok()?;
-        Some(out)
-    } else if ce.contains("br") {
-        let mut dec = brotli::Decompressor::new(raw, 4096).take(max_out as u64);
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out).ok()?;
-        Some(out)
-    } else if ce.contains("zstd") {
-        let mut dec = zstd::stream::Decoder::new(raw).ok()?.take(max_out as u64);
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out).ok()?;
-        Some(out)
-    } else if ce.contains("deflate") {
-        let mut dec = flate2::read::ZlibDecoder::new(raw).take(max_out as u64);
-        let mut out = Vec::new();
-        if dec.read_to_end(&mut out).is_ok() {
-            return Some(out);
-        }
-        let mut raw_dec = flate2::read::DeflateDecoder::new(raw).take(max_out as u64);
-        let mut out2 = Vec::new();
-        raw_dec.read_to_end(&mut out2).ok()?;
-        Some(out2)
-    } else {
-        None
-    }
+    decode_for_capture(raw, headers)
+        .ok()?
+        .map(|(bytes, _)| bytes)
 }
 
 fn build_match(
@@ -566,6 +581,97 @@ mod tests {
         for encoding in ["gzip, br", "unknown", "notgzip"] {
             headers.insert("content-encoding".into(), encoding.into());
             assert!(decode_for_edit(&packed, &headers, 11).is_err());
+        }
+    }
+
+    #[test]
+    fn search_decodes_every_gzip_member_and_matches_encoding_tokens_exactly() {
+        let mut packed = compressed("gzip", b"first");
+        packed.extend(compressed("gzip", b"second"));
+        let mut headers = BTreeMap::from([("CONTENT-Encoding".into(), " Gzip ".into())]);
+        assert_eq!(
+            maybe_decompress_for_search(&packed, &headers).unwrap(),
+            b"firstsecond"
+        );
+        headers.insert("CONTENT-Encoding".into(), "notgzip".into());
+        assert!(maybe_decompress_for_search(&packed, &headers).is_none());
+    }
+
+    #[test]
+    fn search_respects_decoded_and_truncated_flags_and_reads_legacy_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(mercury_core::Context::new(dir.path().into()));
+        let mut packed = compressed("gzip", b"first");
+        packed.extend(compressed("gzip", b"second"));
+        let headers = BTreeMap::from([("Content-Encoding".into(), "gzip".into())]);
+        let mut req = CaptureRequest {
+            headers: headers.clone(),
+            response_headers: headers,
+            req_body_raw: packed.clone(),
+            resp_body_raw: packed,
+            ..Default::default()
+        };
+        let plain = Matcher::BytesExact(b"firstsecond".to_vec());
+        let gzip_header = Matcher::BytesExact(vec![0x1f, 0x8b]);
+        for response in [false, true] {
+            assert!(
+                search_body(&store, &req, response, &plain, false)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        // A gzip file transferred with gzip Content-Encoding remains a gzip file.
+        req.request_body_decoded = true;
+        req.response_body_truncated = true;
+        for response in [false, true] {
+            let m = search_body(&store, &req, response, &gzip_header, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(m.offset, 0);
+        }
+    }
+
+    #[test]
+    fn previews_distinguish_exact_fit_overflow_and_bad_trailers() {
+        let body = b"the boundary can straddle a block".repeat(511);
+        for name in ["gzip", "br", "zstd", "deflate", "raw-deflate"] {
+            let mut packed = compressed(name, &body);
+            let encoding = name.trim_start_matches("raw-");
+            let headers = BTreeMap::from([("Content-Encoding".into(), encoding.into())]);
+            for limit in [0, 1, 8192, body.len() - 1, body.len(), body.len() + 1] {
+                let (prefix, truncated) =
+                    decode_limited(&packed, &headers, limit).unwrap().unwrap();
+                assert_eq!(prefix, body[..limit.min(body.len())], "{name}, {limit}");
+                assert_eq!(truncated, body.len() > limit, "{name}, {limit}");
+            }
+            packed.pop();
+            assert!(
+                decode_limited(&packed, &headers, body.len()).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_budget_applies_across_gzip_members() {
+        let headers = BTreeMap::from([("content-encoding".into(), "x-gzip".into())]);
+        let mut packed = compressed("gzip", &vec![b'x'; 1 << 20]).repeat(32);
+        packed.extend(compressed("gzip", b"y"));
+        let (prefix, truncated) = decode_for_capture(&packed, &headers).unwrap().unwrap();
+        assert!(truncated);
+        assert_eq!(prefix.len(), 32 << 20);
+        assert!(prefix.iter().all(|&b| b == b'x'));
+    }
+
+    #[test]
+    fn capture_only_treats_identity_as_unencoded() {
+        let mut headers = BTreeMap::new();
+        assert!(decode_for_capture(b"plain", &headers).unwrap().is_none());
+        headers.insert("Content-Encoding".into(), "Identity".into());
+        assert!(decode_for_capture(b"plain", &headers).unwrap().is_none());
+        for name in ["notgzip", "gzip, br", "gzip", "br", "deflate", "zstd"] {
+            headers.insert("Content-Encoding".into(), name.into());
+            assert!(decode_for_capture(b"bad", &headers).is_err(), "{name}");
         }
     }
 }

@@ -39,6 +39,11 @@ import { copyText } from '@/utils/cryptUtils';
 const FLUSH_INTERVAL_MS = 80;
 /** 待处理队列上限 */
 const MAX_PENDING_UPDATES = 2000;
+// 没有下一批可供比对时低频复核，给刚写入、尚未送达的批次留出时间。
+const IDLE_STATUS_MS = 5000;
+const BATCH_GRACE_MS = 500;
+// 停止超时后，线程仍可能自行退出且没有尾批。仅在接下来的 10 秒内复核。
+const STOP_RECHECK_DELAYS_MS = [500, 1500, 3000, 5000];
 
 /** 稳定 id/stickyKey：切包后可按协议层+字段名恢复选中 */
 function layersToTreeNodes(layers) {
@@ -88,8 +93,13 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
 
   /** @type {object[]} */
   let pendingUpdates = [];
+  let pendingRowCount = 0;
+  let coveredCount = 0;
   let flushTimer = null;
   let tableDirty = false;
+  let syncGeneration = 0;
+  let readingSnapshot = false;
+  let needsSnapshot = false;
 
   const connRevision = ref(0);
 
@@ -124,6 +134,7 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
   let unsubscribeNicConn = null;
   let unsubscribeNicCleared = null;
   let unsubscribeNicWarn = null;
+  let streamGeneration = 0;
 
   const parsedCaptureFilter = computed(() => parseCaptureFilterText(captureFilterText.value));
   const captureFilterActive = computed(() => parsedCaptureFilter.value.rules.length > 0);
@@ -231,22 +242,35 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
     Object.entries(headers || {}).map(([key, value]) => ({ key, value }));
 
   function resetConnections() {
-    cancelConnFlush();
+    cancelStopCheck();
+    cancelPendingReads();
+    coveredCount = 0;
+    lastStatusWarn = '';
     connByKey.value = new Map();
     connectionOrder.value = [];
     packetCount.value = 0;
-    selectedConnection.value = null;
-    selectedConnectionPackets.value = [];
-    selectedConnectionPacketTotal.value = 0;
+    closeConnectionDetail();
+    closePacketDetail();
     tableDirty = false;
   }
 
-  function cancelConnFlush() {
-    if (flushTimer) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
+  // 停止、清空、换页和新快照都会使旧列表、包数和详情请求失效。
+  function cancelPendingReads() {
+    syncGeneration++;
+    readingSnapshot = false;
+    needsSnapshot = false;
+    clearTimeout(flushTimer);
+    flushTimer = null;
     pendingUpdates = [];
+    pendingRowCount = 0;
+    clearTimeout(packetCountTimer);
+    packetCountTimer = null;
+    clearTimeout(heartbeatTimer);
+    heartbeatTimer = null;
+    clearTimeout(detailRefreshTimer);
+    detailRefreshTimer = null;
+    detailFetchSeq++;
+    detailLoading.value = false;
   }
 
   function markTableDirty() {
@@ -261,10 +285,11 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
   }
 
   function scheduleConnFlush() {
-    if (flushTimer) return;
+    if (flushTimer || readingSnapshot) return;
     flushTimer = setTimeout(() => {
       flushTimer = null;
-      ingestPendingUpdates();
+      if (needsSnapshot) void refreshConnections();
+      else ingestPendingUpdates();
     }, FLUSH_INTERVAL_MS);
   }
 
@@ -288,13 +313,14 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
         markTableDirty();
       }
       if (isSelected) {
-        selectedConnection.value = null;
-        selectedConnectionPackets.value = [];
-        selectedConnectionPacketTotal.value = 0;
+        closeConnectionDetail();
+        closePacketDetail();
       }
       return;
     }
 
+    // 网卡记录在清空前只追加。快照已包含的旧事件不能覆盖更新的包数。
+    if (nextCount < prevCount) return;
     if (!conn) {
       conn = { ...summary };
       map.set(summary.key, conn);
@@ -314,7 +340,6 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
     if (isSelected) {
       selectedConnection.value = conn;
       const shown = selectedConnectionPackets.value?.length || 0;
-      // 增减都刷新，避免淘汰后摘要已降、详情仍旧，或摘要虚高、详情已少
       if (nextCount !== prevCount || nextCount !== shown) {
         scheduleDetailRefresh(summary.key);
       }
@@ -348,6 +373,7 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
         }
         markTableDirty();
       }
+      return true;
     } catch (error) {
       if (seq !== detailFetchSeq) return;
       if (showLoading) {
@@ -355,7 +381,7 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
         selectedConnectionPackets.value = [];
       }
     } finally {
-      if (showLoading && seq === detailFetchSeq) {
+      if (seq === detailFetchSeq) {
         detailLoading.value = false;
       }
     }
@@ -363,7 +389,7 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
 
   function scheduleDetailRefresh(connKey) {
     if (!connKey || selectedConnection.value?.key !== connKey) return;
-    if (pageSuspended || active?.value === false) return;
+    if (!isRunning.value || readingSnapshot || pageSuspended || active?.value === false) return;
     if (detailRefreshTimer) clearTimeout(detailRefreshTimer);
     detailRefreshTimer = setTimeout(() => {
       detailRefreshTimer = null;
@@ -374,109 +400,156 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
     }, 120);
   }
 
+  function coveredPackets() {
+    // 旧版事件只有摘要数组。在静止复核或切入新版批次时再汇总，避免每批扫表。
+    if (coveredCount == null) {
+      coveredCount = 0;
+      for (const row of connByKey.value.values()) coveredCount += row.packetCount;
+    }
+    return coveredCount;
+  }
+
   function ingestPendingUpdates() {
     if (pendingUpdates.length === 0) return;
-    const batch = pendingUpdates;
+    const batches = pendingUpdates;
     pendingUpdates = [];
-    for (const summary of batch) {
-      upsertConnSummary(summary);
+    pendingRowCount = 0;
+    for (const { rows, from, count } of batches) {
+      if (count != null) {
+        // 快照可能已覆盖整批或其中一部分。只在两个范围完全断开时补快照。
+        if (count <= coveredPackets()) continue;
+        if (from > coveredCount) {
+          void refreshConnections();
+          return;
+        }
+      }
+      for (const summary of rows) upsertConnSummary(summary);
+      coveredCount = count;
     }
     flushTableIfDirty();
     refreshPacketCountDebounced();
   }
 
   let packetCountTimer = null;
+  let heartbeatTimer = null;
+  let statusRequest = 0;
+  let appliedStatusRequest = 0;
   let lastStatusWarn = '';
-  function refreshPacketCountDebounced() {
-    if (packetCountTimer) return;
-    packetCountTimer = setTimeout(async () => {
-      packetCountTimer = null;
-      try {
-        const st = await GoApp.GetPacketStatus();
-        packetCount.value = st.count ?? 0;
-        const warn = st.warn || (st.writeStopped ? '网卡会话磁盘配额已满，已停止写入' : '') ||
-          (st.droppedQueue > 0 ? `抓包队列拥堵，已丢弃 ${st.droppedQueue} 包` : '');
-        if (warn && warn !== lastStatusWarn) {
-          lastStatusWarn = warn;
-          toastWarning(warn);
-        }
-      } catch {
-        /* ignore */
+  function showNicWarning(message) {
+    if (!message || message === lastStatusWarn) return;
+    lastStatusWarn = message;
+    toastWarning(message);
+  }
+
+  function applyPacketStatus(st) {
+    packetCount.value = st.count ?? 0;
+    if (st.writeStopped) {
+      showNicWarning(st.lastError || st.warn || '网卡会话文件已停止写入');
+      return;
+    }
+    // droppedQueue 是兼容旧接口的字段名，后端仅在会话包数达到上限后累加。
+    if (st.droppedQueue > 0 && (!st.running || !st.warn)) {
+      showNicWarning(`网卡会话包数已达上限，${st.droppedQueue} 个包未保存`);
+    } else {
+      showNicWarning(st.warn || st.lastError);
+    }
+  }
+
+  function scheduleHeartbeat() {
+    clearTimeout(heartbeatTimer);
+    if (!isRunning.value || !unsubscribeNicConn || stopCheckTimer || packetCountTimer) return;
+    heartbeatTimer = setTimeout(() => void readLiveStatus(true), IDLE_STATUS_MS);
+  }
+
+  async function readLiveStatus(checkTail) {
+    const generation = syncGeneration;
+    const request = ++statusRequest;
+    try {
+      const st = await GoApp.GetPacketStatus();
+      // 只丢弃已被更新结果覆盖的响应。慢请求不能因为后续查询仍在途中就一直被忽略。
+      if (generation !== syncGeneration || request < appliedStatusRequest) return;
+      appliedStatusRequest = request;
+      if (isRunning.value && st.running === false) return syncStoppedCapture(st);
+      applyPacketStatus(st);
+      if (checkTail && request === statusRequest && !packetCountTimer && !pendingUpdates.length &&
+          Number.isSafeInteger(st.count) && st.count !== coveredPackets()) {
+        heartbeatTimer = setTimeout(() => {
+          if (generation !== syncGeneration || request !== statusRequest) return;
+          if (!pendingUpdates.length && st.count !== coveredPackets()) void refreshConnections();
+          else scheduleHeartbeat();
+        }, BATCH_GRACE_MS);
+        return;
       }
+    } catch {
+      // 临时查询失败，下一次批次或空闲复核时再读。
+    }
+    if (generation === syncGeneration && request === statusRequest) scheduleHeartbeat();
+  }
+
+  function refreshPacketCountDebounced() {
+    clearTimeout(heartbeatTimer);
+    if (packetCountTimer) return;
+    packetCountTimer = setTimeout(() => {
+      packetCountTimer = null;
+      void readLiveStatus(false);
     }, 250);
   }
 
   function enqueueConnUpdates(batch) {
-    if (!Array.isArray(batch) || batch.length === 0) return;
-    for (const summary of batch) {
-      if (!summary?.key) continue;
-      if (pendingUpdates.length >= MAX_PENDING_UPDATES) {
-        pendingUpdates.shift();
-      }
-      pendingUpdates.push(summary);
+    const rows = Array.isArray(batch) ? batch : batch?.rows;
+    if (needsSnapshot || !Array.isArray(rows) || !rows.length) return;
+    if (pendingRowCount + rows.length > MAX_PENDING_UPDATES) {
+      // 仅界面摘要落后。下个刷新周期回读后端，不能当成抓包丢失。
+      needsSnapshot = true;
+    } else {
+      const { from, count } = batch;
+      const versioned = Number.isSafeInteger(from) && from >= 0 && Number.isSafeInteger(count) && count > from;
+      pendingUpdates.push({ rows, from, count: versioned ? count : null });
+      pendingRowCount += rows.length;
     }
     scheduleConnFlush();
   }
 
-  function loadConnectionsBulk(list) {
+  async function loadConnectionsBulk(list) {
     // 切换 TCP/HTTP 视图会 pause → 再 startNicSync 全量刷新；保留右侧详情选中，避免「切回来详情被关掉」
     const prevKey = selectedConnection.value?.key || '';
     const prevPacketId = selectedPacket.value?.id;
     const keepPacketDetail = packetDetailVisible.value && prevPacketId != null;
-    const prevPackets = selectedConnectionPackets.value;
-
-    cancelConnFlush();
-    connByKey.value = new Map();
-    connectionOrder.value = [];
-    packetCount.value = 0;
+    const rows = Array.isArray(list) ? list.filter(row => row?.key && row.packetCount > 0) : [];
+    coveredCount = rows.reduce((total, row) => total + row.packetCount, 0);
+    connByKey.value = new Map(rows.map(row => [row.key, row]));
+    connectionOrder.value = rows;
+    connRevision.value++;
     tableDirty = false;
 
-    if (!Array.isArray(list)) {
-      selectedConnection.value = null;
-      selectedConnectionPackets.value = [];
-      closePacketDetail();
-      return;
-    }
-    for (const summary of list) {
-      upsertConnSummary(summary);
-    }
-    flushTableIfDirty();
-
-    if (!prevKey) {
-      selectedConnection.value = null;
-      selectedConnectionPackets.value = [];
-      return;
-    }
     const conn = connByKey.value.get(prevKey);
     if (!conn) {
-      selectedConnection.value = null;
-      selectedConnectionPackets.value = [];
+      closeConnectionDetail();
       closePacketDetail();
       return;
     }
     selectedConnection.value = conn;
-    selectedConnectionPackets.value = prevPackets;
-    void (async () => {
-      await fetchConnectionPackets(prevKey);
-      if (!keepPacketDetail || selectedConnection.value?.key !== prevKey ||
-          !packetDetailVisible.value || selectedPacket.value?.id !== prevPacketId) return;
-      const pkt = selectedConnectionPackets.value.find((p) => p.id === prevPacketId);
-      if (pkt) {
-        if (releasedPacketId === pkt.id) {
-          releasedPacketId = '';
-          void selectPacket(pkt);
-        } else {
-          selectedPacket.value = pkt;
-        }
+    const loaded = await fetchConnectionPackets(prevKey);
+    if (!loaded || !keepPacketDetail || selectedConnection.value?.key !== prevKey ||
+        !packetDetailVisible.value || selectedPacket.value?.id !== prevPacketId) return;
+    const pkt = selectedConnectionPackets.value.find((p) => p.id === prevPacketId);
+    if (pkt) {
+      if (releasedPacketId === pkt.id) {
+        releasedPacketId = '';
+        void selectPacket(pkt);
       } else {
-        closePacketDetail();
+        selectedPacket.value = pkt;
       }
-    })();
+    } else {
+      closePacketDetail();
+    }
   }
 
   const disableNicStream = () => {
-    GoApp.SetNicPacketStreamEnabled(false).catch(() => {});
+    streamGeneration++;
+    cancelStopCheck();
     if (unsubscribeNicConn) {
+      GoApp.SetNicPacketStreamEnabled(false).catch(() => {});
       unsubscribeNicConn();
       unsubscribeNicConn = null;
     }
@@ -488,32 +561,76 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
       unsubscribeNicWarn();
       unsubscribeNicWarn = null;
     }
-    cancelConnFlush();
+    cancelPendingReads();
   };
 
   const bindNicEvents = () => {
     if (unsubscribeNicConn) return;
-    GoApp.SetNicPacketStreamEnabled(true).catch(() => {});
-    unsubscribeNicConn = Events.On('nic-conn-batch', ({ data: batch }) => enqueueConnUpdates(batch));
+    const stream = ++streamGeneration;
+    unsubscribeNicConn = Events.On('nic-conn-batch', ({ data: batch }) => {
+      if (stream === streamGeneration) enqueueConnUpdates(batch);
+    });
     unsubscribeNicCleared = Events.On('nic-packets-cleared', () => {
-      resetConnections();
+      if (stream === streamGeneration) resetConnections();
     });
     unsubscribeNicWarn = Events.On('nic-capture-warn', ({ data: msg }) => {
-      if (msg) toastWarning(String(msg));
+      if (stream === streamGeneration && msg) showNicWarning(String(msg));
     });
+    return GoApp.SetNicPacketStreamEnabled(true, true).catch(() => {});
   };
 
   const syncRunningState = async () => {
+    const generation = syncGeneration;
     const st = await GoApp.GetPacketStatus();
-    isRunning.value = st.running;
-    packetCount.value = st.count ?? 0;
+    if (generation !== syncGeneration) return;
+    if (!st.running) return syncStoppedCapture(st);
+    isRunning.value = true;
+    await startNicSync();
   };
 
+  async function syncStoppedCapture(status = null) {
+    isRunning.value = false;
+    disableNicStream();
+    // 已确认线程退出，再拉取列表，避免使用停止前并发读取的旧快照。
+    await refreshConnections(status);
+  }
+
+  let stopCheckTimer = null;
+  function cancelStopCheck() {
+    clearTimeout(stopCheckTimer);
+    stopCheckTimer = null;
+  }
+
+  function scheduleStopCheck(attempt = 0) {
+    if (!isRunning.value || pageSuspended || active?.value === false || attempt >= STOP_RECHECK_DELAYS_MS.length) return;
+    const timer = setTimeout(async () => {
+      const st = await GoApp.GetPacketStatus().catch(() => null);
+      // 切页、清空或启动新会话会使已发出的查询失效。
+      if (timer !== stopCheckTimer) return;
+      stopCheckTimer = null;
+      if (st?.running === false) await syncStoppedCapture(st);
+      else scheduleStopCheck(attempt + 1);
+    }, STOP_RECHECK_DELAYS_MS[attempt]);
+    stopCheckTimer = timer;
+  }
+
+  async function reconcileStopFailure() {
+    cancelStopCheck();
+    scheduleStopCheck();
+    await syncRunningState().catch(() => {});
+  }
+
   const clearDataSilent = async () => {
-    cancelConnFlush();
+    try {
+      await GoApp.ClearPackets();
+    } catch (error) {
+      // 后端先停抓包再重置存储。失败时保留原表，回读实际运行状态和尾批。
+      await reconcileStopFailure();
+      throw error;
+    }
+    isRunning.value = false;
+    disableNicStream();
     resetConnections();
-    closePacketDetail();
-    await GoApp.ClearPackets();
   };
 
   /** @returns {Promise<boolean>} 是否已成功启动（取消/失败为 false） */
@@ -551,6 +668,8 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
         toastWarning('当前网卡无本机 IP，remote/local 已按 both 处理');
       }
       const result = await GoApp.StartPacketCapture(selectedInterface.value, bpf);
+      cancelStopCheck();
+      cancelPendingReads();
       showNotification({ message: result, type: STATUS_TYPE.SUCCESS });
       isRunning.value = true;
       await startNicSync();
@@ -566,25 +685,53 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
 
   const stopCapture = async () => {
     try {
-      disableNicStream();
       const result = await GoApp.StopPacketCapture();
       showNotification({ message: result, type: STATUS_TYPE.SUCCESS });
-      isRunning.value = false;
+      await syncStoppedCapture();
     } catch (error) {
       reportOperationError('停止捕获', error);
+      // 停止超时时线程可能还在运行，也可能仅是索引写入失败。
+      await reconcileStopFailure();
     }
   };
 
-  const refreshConnections = async () => {
+  const refreshConnections = async (knownStatus = null) => {
+    cancelPendingReads();
+    const generation = syncGeneration;
+    readingSnapshot = true;
+    // 停止后没有下一批推送，单独重试失败的读取一次。
+    const read = async (request) => {
+      try {
+        return await request();
+      } catch (error) {
+        if (generation !== syncGeneration || isRunning.value) throw error;
+        return request();
+      }
+    };
     try {
-      const [connData, st] = await Promise.all([
-        GoApp.GetNicConnections(),
-        GoApp.GetPacketStatus(),
+      const [rows, status] = await Promise.allSettled([
+        read(GoApp.GetNicConnections),
+        knownStatus ?? read(GoApp.GetPacketStatus),
       ]);
-      loadConnectionsBulk(connData);
-      packetCount.value = st.count ?? 0;
+      if (generation !== syncGeneration) return;
+      if (status.status === 'fulfilled') {
+        if (isRunning.value && status.value.running === false) return syncStoppedCapture(status.value);
+        applyPacketStatus(status.value);
+      } else if (rows.status === 'fulfilled') {
+        // 每个已保存的数据包仅归属一个连接，此处使用未经过界面筛选的完整列表。
+        packetCount.value = rows.value.reduce((total, row) => total + row.packetCount, 0);
+      }
+      if (rows.status === 'rejected') throw rows.reason;
+      await loadConnectionsBulk(rows.value);
+      if (status.status === 'rejected') throw status.reason;
     } catch (e) {
-      console.error('刷新失败:', e);
+      if (generation === syncGeneration) reportOperationError('刷新网卡捕获记录', e);
+    } finally {
+      if (generation === syncGeneration) {
+        readingSnapshot = false;
+        if (needsSnapshot || pendingUpdates.length) scheduleConnFlush();
+        scheduleHeartbeat();
+      }
     }
   };
 
@@ -595,11 +742,13 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
   };
 
   const startNicSync = async () => {
-    await refreshConnections();
-    // 刷新期间页签可能已被切走，避免异步回落时重新订阅后台事件。
+    // 先订阅，再取快照。读取期间收到的增量留到快照提交后处理。
     if (isRunning.value && !pageSuspended && active?.value !== false) {
-      bindNicEvents();
+      const generation = syncGeneration;
+      await bindNicEvents();
+      if (generation !== syncGeneration) return;
     }
+    await refreshConnections();
   };
 
   /** 仅暂停事件流，不清空已抓取的连接（停止捕获后切换选项卡仍可查看） */
@@ -609,10 +758,10 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
 
   const clearData = async () => {
     try {
-      cancelConnFlush();
-      resetConnections();
-      await GoApp.ClearPackets();
-      showNotification({ message: '已清空', type: STATUS_TYPE.SUCCESS });
+      const wasRunning = isRunning.value;
+      await clearDataSilent();
+      const message = wasRunning ? '已停止网卡抓包并清空记录' : '已清空';
+      showNotification({ message, type: STATUS_TYPE.SUCCESS });
     } catch (error) {
       reportOperationError('清空捕获', error);
     }
@@ -624,7 +773,8 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
   };
 
   const applyCaptureFilterSettings = async () => {
-    const { rules, errors } = parseCaptureFilterText(captureFilterDraft.value);
+    const draft = captureFilterDraft.value.trim();
+    const { rules, errors } = parseCaptureFilterText(draft);
     if (errors.length) {
       toastError(errors[0]);
       return;
@@ -636,14 +786,12 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
       }
       if (isRunning.value) {
         await GoApp.SetPacketCaptureFilter(bpf);
-        // 旧连接未经过新过滤器，清空以免列表仍显示无关流量
-        await clearDataSilent();
       }
-      captureFilterText.value = captureFilterDraft.value.trim();
+      captureFilterText.value = draft;
       saveCaptureFilterRules(captureFilterText.value);
       captureFilterVisible.value = false;
       const tip = isRunning.value
-        ? `捕获筛选已应用并清空旧数据`
+        ? '捕获筛选仅对后续数据包生效，已有记录已保留'
         : '捕获筛选已保存，启动抓包时生效';
       showNotification({ message: tip, type: STATUS_TYPE.SUCCESS });
     } catch (error) {
@@ -660,7 +808,7 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
       captureFilterText.value = '';
       saveCaptureFilterRules('');
       captureFilterVisible.value = false;
-      const tip = isRunning.value ? '捕获筛选已清除并恢复默认 BPF' : '捕获筛选已清除';
+      const tip = isRunning.value ? '后续数据包已恢复默认筛选，已有记录已保留' : '捕获筛选已清除';
       showNotification({ message: tip, type: STATUS_TYPE.SUCCESS });
     } catch (error) {
       reportOperationError('清除捕获筛选', error);
@@ -843,7 +991,6 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
   const initNicView = async () => {
     await loadDevices();
     await syncRunningState();
-    await startNicSync();
   };
 
   let releaseTimer;
@@ -863,19 +1010,10 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
     if (isActive && !pageSuspended) {
       clearTimeout(releaseTimer);
       await syncRunningState();
-      await startNicSync();
       startDetailPoll();
     } else {
       scheduleRelease();
       stopDetailPoll();
-      pauseNicSync();
-    }
-  });
-
-  watch(isRunning, async (running) => {
-    if (running && active?.value !== false) {
-      await startNicSync();
-    } else if (!running) {
       pauseNicSync();
     }
   });
@@ -923,7 +1061,6 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
     if (active?.value === false) return;
     clearTimeout(releaseTimer);
     await syncRunningState();
-    await startNicSync();
     startDetailPoll();
   });
 
@@ -935,12 +1072,9 @@ export function useCaptureNic({ active, filterText, kindFilter } = {}) {
   });
 
   onUnmounted(() => {
+    pageSuspended = true;
     clearTimeout(releaseTimer);
     stopDetailPoll();
-    if (detailRefreshTimer) {
-      clearTimeout(detailRefreshTimer);
-      detailRefreshTimer = null;
-    }
     disableNicStream();
   });
 

@@ -77,7 +77,7 @@ export function useSniffDetailParts({ selectedId }) {
       if (!current()) return '';
       console.error('GetCapturePartChunk', part, e);
       // 失败不写缓存，保留重试入口。
-      if (opts.notify) toastError(`加载完整正文失败：${e?.message || e}`);
+      if (opts.notify) toastError(`加载正文失败：${e?.message || e}`);
       return '';
     } finally {
       if (current()) delete detailPartsLoading.value[key];
@@ -86,7 +86,8 @@ export function useSniffDetailParts({ selectedId }) {
 
   async function fetchCaptureDetail(id) {
     if (!id) return null;
-    const detail = await GoApp.GetCaptureDetail(id);
+    // WebSocket 正文按稳定帧号分页，普通元数据刷新无需复制整条消息历史。
+    const detail = await GoApp.GetCaptureDetail(id, false);
     if (!detail || typeof detail !== 'object') return detail;
     detail.requestBody = asPlainText(detail.requestBody);
     detail.responseBody = asPlainText(detail.responseBody);

@@ -20,7 +20,7 @@ use crate::proxy::CaptureManager;
 use crate::redir::GlobalRedirectManager;
 use crate::redir::filter::RedirectFilter;
 use crate::settings::SniffSettings;
-use crate::storage::search::{SearchQuery, maybe_decompress_for_search};
+use crate::storage::search::{MAX_DECODED_BODY_BYTES, SearchQuery, decode_for_capture};
 use crate::types::{DEFAULT_PROXY_PORT, DEFAULT_SHIM_PORT};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -40,6 +40,7 @@ pub const METHODS: &[&str] = &[
     "GetGlobalRedirectStatus",
     "GetCaptureStatus",
     "DiagnoseHTTPSProxy",
+    "RetrySystemProxyRestore",
     "IsElevated",
     // Root Cert
     "GetCertStatus",
@@ -49,6 +50,8 @@ pub const METHODS: &[&str] = &[
     // Sessions / History / Search / Export
     "GetCaptures",
     "GetCapturePage",
+    "GetCaptureChanges",
+    "GetCaptureWsPage",
     "GetCaptureSummary",
     "GetCaptureDetail",
     "GetCapturePartChunk",
@@ -213,7 +216,7 @@ impl CaptureService {
     /// Graceful shutdown: restore system proxy, stop WinDivert / Helper, stop NIC capture, flush DBs.
     pub fn shutdown(&self) {
         self.redir.stop();
-        let _ = self.proxy.stop();
+        self.proxy.stop_for_shutdown();
         let _ = self.nic.stop();
         self.dissect.stop_all("shutdown");
         if !self.isolated {
@@ -264,12 +267,15 @@ impl CaptureService {
         // Stop can always cancel an in-flight redirect or listener start.
         let _transition = matches!(
             method,
-            "StartCapture" | "StartTransparentCapture" | "StartGlobalRedirect"
+            "StartCapture"
+                | "StartTransparentCapture"
+                | "StartGlobalRedirect"
+                | "RetrySystemProxyRestore"
         )
         .then(|| {
             self.transitioning
                 .try_lock()
-                .map_err(|_| "代理正在启动，请稍后重试".to_owned())
+                .map_err(|_| "代理正在切换或导入会话，请稍后重试".to_owned())
         })
         .transpose()?;
         let epoch = self.proxy.epoch();
@@ -402,6 +408,10 @@ impl CaptureService {
             )),
             "GetCaptureStatus" => Ok(json!(self.proxy.status())),
             "DiagnoseHTTPSProxy" => Ok(json!(self.proxy.diagnose_https_proxy())),
+            "RetrySystemProxyRestore" => {
+                self.proxy.retry_system_proxy_restore()?;
+                Ok(json!("系统代理恢复检查已完成"))
+            }
             "IsElevated" => Ok(json!(is_elevated())),
 
             // Root Cert
@@ -421,13 +431,29 @@ impl CaptureService {
                 let host = str_arg(args, 2).unwrap_or("");
                 Ok(json!(self.proxy.get_page(before, limit, host)))
             }
+            "GetCaptureChanges" => {
+                let since = args.first().and_then(Value::as_u64).unwrap_or(0);
+                let limit = usize_arg(args, 1).unwrap_or(0);
+                Ok(json!(self.proxy.store.changes_after(since, limit)))
+            }
+            "GetCaptureWsPage" => {
+                let id = str_arg(args, 0).unwrap_or("");
+                let after = usize_arg(args, 1);
+                let limit = usize_arg(args, 2).unwrap_or(0);
+                Ok(json!(self.proxy.store.ws_page(id, after, limit)?))
+            }
             "GetCaptureSummary" => {
                 let id = str_arg(args, 0).unwrap_or("");
                 Ok(json!(self.proxy.get_summary(id)?))
             }
             "GetCaptureDetail" => {
                 let id = str_arg(args, 0).unwrap_or("");
-                Ok(json!(self.proxy.get_detail(id)?))
+                // Retain the complete result for callers of the original command.
+                if bool_arg(args, 1).unwrap_or(true) {
+                    Ok(json!(self.proxy.get_detail(id)?))
+                } else {
+                    Ok(json!(self.proxy.store.get_detail_without_ws(id)?))
+                }
             }
             "GetCapturePartChunk" => {
                 let id = str_arg(args, 0).unwrap_or("");
@@ -446,12 +472,32 @@ impl CaptureService {
                     .store
                     .get_raw_session(id)
                     .ok_or_else(|| "会话不存在或已过期".to_owned())?;
-                let raw = self.proxy.store.read_full_body(&req, false)?;
-                if raw.len() > (32 << 20) {
+                if req.request_body_truncated {
+                    return Err("请求正文只保留了部分内容，无法作为完整请求打开".into());
+                }
+                if req.request_body_decode_failed {
+                    return Err("请求正文解压失败，无法作为已解压请求打开".into());
+                }
+                let mut body = self.proxy.store.read_full_body(&req, false)?;
+                if body.len() > MAX_DECODED_BODY_BYTES {
                     return Err("请求正文超过 32 MiB".into());
                 }
-                let decoded = maybe_decompress_for_search(&raw, &req.headers).unwrap_or(raw);
-                Ok(json!(B64.encode(decoded)))
+                // Earlier v3 sessions may hold either encoded bytes or already
+                // decoded content with the original HTTP headers. New captures
+                // tag the latter explicitly, including gzip files sent via gzip.
+                if !req.request_body_decoded {
+                    if body.is_empty() && req.request_size > 0 && req.protocol != "WebSocket" {
+                        return Err("历史记录未保存请求正文，无法作为完整请求打开".into());
+                    }
+                    if let Ok(Some((decoded, truncated))) = decode_for_capture(&body, &req.headers)
+                    {
+                        if truncated {
+                            return Err("解压后的请求正文超过 32 MiB，无法完整打开".into());
+                        }
+                        body = decoded;
+                    }
+                }
+                Ok(json!(B64.encode(body)))
             }
             "DeleteCapture" => {
                 let id = str_arg(args, 0).unwrap_or("");
@@ -495,60 +541,70 @@ impl CaptureService {
                 self.proxy.cancel_search();
                 Ok(Value::Null)
             }
-            "ExportSniffSessionsToPath" => {
-                let path = str_arg(args, 0).unwrap_or("").trim();
+            "ExportSniffSessionsToPath"
+            | "ExportSniffSessionsByIDs"
+            | "ExportSniffHARToPath"
+            | "ExportRedactedSniffHARToPath" => {
+                let by_id = method == "ExportSniffSessionsByIDs";
+                let har = matches!(
+                    method,
+                    "ExportSniffHARToPath" | "ExportRedactedSniffHARToPath"
+                );
+                let redacted = method == "ExportRedactedSniffHARToPath";
+                let ids: Option<Vec<String>> = if by_id {
+                    Some(
+                        serde_json::from_value(args.first().cloned().unwrap_or_else(|| json!([])))
+                            .map_err(|e| format!("ID 列表无效: {e}"))?,
+                    )
+                } else {
+                    None
+                };
+                let path = str_arg(args, usize::from(by_id))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
                 if path.is_empty() {
                     return Err("路径为空".into());
                 }
-                let n = self
-                    .proxy
-                    .store
-                    .write_snapshot_to_file(Path::new(path), None)?;
-                Ok(json!(format!("已导出 {n} 条会话到 {path}")))
-            }
-            "ExportSniffSessionsByIDs" => {
-                let ids: Vec<String> =
-                    serde_json::from_value(args.first().cloned().unwrap_or_else(|| json!([])))
-                        .map_err(|e| format!("ID 列表无效: {e}"))?;
-                let path = str_arg(args, 1).unwrap_or("").trim();
-                if path.is_empty() {
-                    return Err("路径为空".into());
-                }
-                let n = self
-                    .proxy
-                    .store
-                    .write_snapshot_to_file(Path::new(path), Some(&ids))?;
-                Ok(json!(format!("已导出 {n} 条会话到 {path}")))
+                let proxy = self.proxy.clone();
+                tokio::task::spawn_blocking(move || {
+                    let n = if har {
+                        proxy.export_har(Path::new(&path), redacted)?
+                    } else {
+                        proxy
+                            .store
+                            .write_snapshot_to_file(Path::new(&path), ids.as_deref())?
+                    };
+                    let label = if redacted { "脱敏会话" } else { "会话" };
+                    Ok(json!(format!("已导出 {n} 条{label}到 {path}")))
+                })
+                .await
+                .map_err(|e| format!("导出会话失败：{e}"))?
             }
             "ImportSniffSessionsPath" => {
                 let path = str_arg(args, 0).unwrap_or("").trim();
                 if path.is_empty() {
                     return Err("路径为空".into());
                 }
-                let (imported, truncated) =
-                    self.proxy.store.read_snapshot_from_file(Path::new(path))?;
-                self.ctx.emit("sniff-sessions-imported", json!(imported));
-                let mut msg = format!("已导入 {imported} 条会话");
-                if truncated {
-                    msg.push_str("（存储配额已满，后续条目已截断）");
-                }
-                Ok(json!(msg))
-            }
-            "ExportSniffHARToPath" => {
-                let path = str_arg(args, 0).unwrap_or("").trim();
-                if path.is_empty() {
-                    return Err("路径为空".into());
-                }
-                let n = self.proxy.export_har(Path::new(path), false)?;
-                Ok(json!(format!("已导出 {n} 条会话到 {path}")))
-            }
-            "ExportRedactedSniffHARToPath" => {
-                let path = str_arg(args, 0).unwrap_or("").trim();
-                if path.is_empty() {
-                    return Err("路径为空".into());
-                }
-                let n = self.proxy.export_har(Path::new(path), true)?;
-                Ok(json!(format!("已导出 {n} 条脱敏会话到 {path}")))
+                // Keep the gate until SQLite finishes even if the caller closes
+                // its window. Never mix the previous run's final writes into the import.
+                let gate = self
+                    .transitioning
+                    .clone()
+                    .try_lock_owned()
+                    .map_err(|_| "代理正在切换或导入会话，请稍后重试".to_string())?;
+                self.proxy.wait_until_stopped().await?;
+                let path = path.to_owned();
+                let store = self.proxy.store.clone();
+                let ctx = self.ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _gate = gate;
+                    let (imported, _) = store.read_snapshot_from_file(Path::new(&path))?;
+                    ctx.emit("sniff-sessions-imported", json!(imported));
+                    Ok(json!(format!("已导入 {imported} 条会话")))
+                })
+                .await
+                .map_err(|e| format!("导入会话失败：{e}"))?
             }
 
             // Settings / Rules / Breakpoints
@@ -631,7 +687,8 @@ impl CaptureService {
             }
             "SetNicPacketStreamEnabled" => {
                 let enabled = bool_arg(args, 0).unwrap_or(true);
-                self.nic.set_packet_stream_enabled(enabled);
+                self.nic
+                    .set_packet_stream_enabled(enabled, bool_arg(args, 1).unwrap_or(false));
                 Ok(Value::Null)
             }
             "ExportNicPcapToPath" => {
@@ -768,6 +825,76 @@ mod lifecycle_tests {
             .unwrap()
             .port();
         (tmp, service, port)
+    }
+
+    #[tokio::test]
+    async fn restore_and_import_cannot_replace_a_running_capture() {
+        let (tmp, svc, port) = fixture();
+        let path = tmp.path().join("empty.json");
+        svc.proxy.store.write_snapshot_to_file(&path, None).unwrap();
+        svc.proxy
+            .store
+            .upsert(CaptureRequest {
+                id: "retained".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        svc.dispatch(
+            "StartCapture",
+            &[json!("127.0.0.1"), json!(port), json!(false)],
+        )
+        .await
+        .unwrap();
+        let running = svc.dispatch("GetCaptureStatus", &[]).await.unwrap();
+        assert_eq!(running["systemProxyState"], "active");
+        assert_eq!(running["systemProxyEnabled"], true);
+        assert!(svc.dispatch("RetrySystemProxyRestore", &[]).await.is_err());
+        assert!(
+            svc.dispatch("ImportSniffSessionsPath", &[json!(path)])
+                .await
+                .is_err()
+        );
+        assert!(svc.proxy.status().system_proxy_enabled);
+        assert!(svc.proxy.get_summary("retained").is_ok());
+        svc.dispatch("StopCapture", &[]).await.unwrap();
+        svc.dispatch("RetrySystemProxyRestore", &[]).await.unwrap();
+        let stopped = svc.dispatch("GetCaptureStatus", &[]).await.unwrap();
+        assert_eq!(stopped["systemProxyState"], "inactive");
+        assert_eq!(stopped["systemProxyEnabled"], false);
+        svc.dispatch("ImportSniffSessionsPath", &[json!(path)])
+            .await
+            .unwrap();
+        assert!(svc.proxy.get_captures().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_preview_is_not_a_complete_replay_body() {
+        let (_tmp, svc, _) = fixture();
+        let mut req = CaptureRequest {
+            id: "preview".into(),
+            request_size: 12,
+            request_body_truncated: true,
+            request_body_decoded: true,
+            req_body_raw: b"first part".to_vec(),
+            ..Default::default()
+        };
+        svc.proxy.store.upsert(req.clone()).unwrap();
+        let result = svc
+            .dispatch("GetSniffRequestBody", &[json!("preview")])
+            .await;
+        assert!(result.unwrap_err().contains("部分"));
+        // Before the flags existed, v3 also stored plain content under its
+        // original encoding header. It must stay readable after the upgrade.
+        req.request_body_truncated = false;
+        req.request_body_decoded = false;
+        req.headers.insert("Content-Encoding".into(), "gzip".into());
+        svc.proxy.store.upsert(req).unwrap();
+        assert_eq!(
+            svc.dispatch("GetSniffRequestBody", &[json!("preview")])
+                .await
+                .unwrap(),
+            B64.encode(b"first part")
+        );
     }
 
     #[tokio::test]

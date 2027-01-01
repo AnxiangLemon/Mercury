@@ -1,8 +1,12 @@
+use super::export::{Body, ExportRows, write_json};
 use crate::storage::CaptureStore;
 use crate::types::{CaptureRequest, is_binary_body};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use mercury_core::atomic_write;
+use serde::{
+    Serialize, Serializer,
+    ser::{Error, SerializeSeq},
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -12,34 +16,152 @@ pub fn write_har_to_file(
     path: &Path,
     redacted: bool,
 ) -> Result<usize, String> {
-    let summaries = store.list_summaries();
-    let mut host_map: HashMap<String, String> = HashMap::new();
-    let mut entries = Vec::with_capacity(summaries.len());
-
-    for summary in &summaries {
-        let Some(req) = store.get_raw_session(&summary.id) else {
-            continue;
-        };
-        entries.push(build_har_entry(store, &req, redacted, &mut host_map));
+    #[derive(Serialize)]
+    struct Archive<'a> {
+        log: Log<'a>,
     }
-
-    let doc = json!({
-        "log": {
-            "version": "1.2",
-            "creator": {
-                "name": "Mercury Rust",
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-            "entries": entries,
-        }
-    });
-    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| format!("序列化 HAR 失败：{e}"))?;
-    atomic_write(path, &bytes)?;
-    Ok(summaries.len())
+    #[derive(Serialize)]
+    struct Log<'a> {
+        version: &'static str,
+        creator: Value,
+        entries: HarEntries<'a>,
+    }
+    let mut rows = ExportRows::new(store, None);
+    rows.keys.sort_by_key(|(_, seq)| *seq);
+    let count = rows.keys.len();
+    let log = Log {
+        version: "1.2",
+        creator: json!({"name": "Mercury Rust", "version": env!("CARGO_PKG_VERSION")}),
+        entries: HarEntries { rows, redacted },
+    };
+    write_json(path, &Archive { log })?;
+    Ok(count)
 }
 
-fn build_har_entry(
-    store: &CaptureStore,
+struct HarEntries<'a> {
+    rows: ExportRows<'a>,
+    redacted: bool,
+}
+
+impl Serialize for HarEntries<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut hosts = HashMap::new();
+        let mut seq = serializer.serialize_seq(Some(self.rows.keys.len()))?;
+        for key in &self.rows.keys {
+            // HAR does not contain WS frames. Project just the HTTP fields,
+            // including for a connection holding a large message history.
+            let (mut entry, bodies, decoded_file) = self
+                .rows
+                .read(key, |req| {
+                    let mut entry = har_metadata(req, self.redacted, &mut hosts);
+                    let mut decoded_file = None;
+                    if req.response_body_decoded && !req.response_body_truncated && !req.streaming {
+                        if let Some(file) = &req.resp_body_file {
+                            decoded_file = Some(self.rows.store.body_dir().join(file));
+                        } else {
+                            let len = if req.resp_body_raw.is_empty() {
+                                req.response_body.len()
+                            } else {
+                                req.resp_body_raw.len()
+                            };
+                            entry["response"]["content"]["size"] = json!(len);
+                        }
+                    }
+                    let bodies = (!self.redacted).then(|| {
+                        let mime = req
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, v)| v.to_owned())
+                            .unwrap_or_else(|| "application/octet-stream".to_owned());
+                        (
+                            mime,
+                            har_body(self.rows.store, req, false),
+                            har_body(self.rows.store, req, true),
+                        )
+                    });
+                    (entry, bodies, decoded_file)
+                })
+                .map_err(S::Error::custom)?;
+            if let Some(file) = decoded_file
+                && let Ok(metadata) = std::fs::metadata(file)
+            {
+                entry["response"]["content"]["size"] = json!(metadata.len());
+            }
+            if let Some((mime, request, response)) = bodies {
+                let bytes = request
+                    .map_err(S::Error::custom)?
+                    .into_bytes()
+                    .map_err(S::Error::custom)?;
+                if !bytes.is_empty() {
+                    let post = &mut entry["request"]["postData"];
+                    *post = json!({"mimeType":mime});
+                    let binary = is_binary_body(&bytes);
+                    post["text"] = Value::String(har_text(bytes, binary));
+                }
+                let bytes = response
+                    .map_err(S::Error::custom)?
+                    .into_bytes()
+                    .map_err(S::Error::custom)?;
+                if !bytes.is_empty() {
+                    let content = &mut entry["response"]["content"];
+                    let binary = is_binary_body(&bytes);
+                    if binary {
+                        content["encoding"] = json!("base64");
+                    }
+                    content["text"] = Value::String(har_text(bytes, binary));
+                }
+            }
+            seq.serialize_element(&entry)?;
+        }
+        self.rows.check_reset().map_err(S::Error::custom)?;
+        seq.end()
+    }
+}
+
+fn har_body(store: &CaptureStore, req: &CaptureRequest, response: bool) -> Result<Body, String> {
+    let name = if response {
+        &req.resp_body_file
+    } else {
+        &req.req_body_file
+    };
+    match name {
+        Some(file) => Ok(Body::File(store.body_dir().join(file))),
+        // Keep the existing inline hex and text fallback for old records.
+        None => store.read_full_body(req, response).map(Body::Inline),
+    }
+}
+
+fn har_text(bytes: Vec<u8>, binary: bool) -> String {
+    if binary {
+        B64.encode(bytes)
+    } else {
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    }
+}
+
+fn har_timings(req: &CaptureRequest) -> Value {
+    if let Some(t) = req.timings
+        && !req.streaming
+    {
+        let phases = [t.blocked, t.connect.unwrap_or(0), t.send, t.wait, t.receive];
+        if phases.iter().all(|&n| n >= 0)
+            && phases.into_iter().try_fold(0i64, i64::checked_add) == Some(req.duration)
+        {
+            return json!(t);
+        }
+    }
+    // HAR readers expect all three mandatory fields. Keep the elapsed time
+    // separately for tunnels, local responses, live streams and older snapshots.
+    json!({
+        "send": 0, "wait": 0, "receive": 0,
+        "_mercuryUnattributed": req.duration.max(0),
+        "comment": "Only total duration was observed. Phase values are placeholders."
+    })
+}
+
+fn har_metadata(
     req: &CaptureRequest,
     redacted: bool,
     host_map: &mut HashMap<String, String>,
@@ -49,6 +171,13 @@ fn build_har_entry(
     } else {
         "HTTP/1.1"
     };
+    let mut content = json!({
+        "size": req.response_size,
+        "mimeType": req.content_type,
+    });
+    if req.response_body_truncated || req.streaming {
+        content["_truncated"] = json!(true);
+    }
 
     if redacted {
         let host_key = req.host.to_ascii_lowercase();
@@ -81,20 +210,13 @@ fn build_har_entry(
                 "httpVersion": http_ver,
                 "cookies": [],
                 "headers": [],
-                "content": {
-                    "size": req.response_size,
-                    "mimeType": req.content_type,
-                },
+                "content": content,
                 "redirectURL": "",
                 "headersSize": -1,
                 "bodySize": req.response_size,
             },
             "cache": {},
-            "timings": {
-                "send": 0,
-                "wait": req.duration.max(0),
-                "receive": 0,
-            }
+            "timings": har_timings(req),
         });
     }
 
@@ -109,9 +231,6 @@ fn build_har_entry(
         .map(|(k, v)| json!({ "name": k, "value": v }))
         .collect();
 
-    let req_body = store.read_full_body(req, false).unwrap_or_default();
-    let resp_body = store.read_full_body(req, true).unwrap_or_default();
-
     let mut request_obj = json!({
         "method": req.method,
         "url": req.url,
@@ -122,37 +241,15 @@ fn build_har_entry(
         "headersSize": -1,
         "bodySize": req.request_size,
     });
-    if !req_body.is_empty() {
-        let ct = req
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("application/octet-stream");
-        let text = if is_binary_body(&req_body) {
-            B64.encode(&req_body)
-        } else {
-            String::from_utf8_lossy(&req_body).into_owned()
-        };
-        request_obj["postData"] = json!({
-            "mimeType": ct,
-            "text": text,
-        });
+    if req.request_body_truncated {
+        request_obj["_truncated"] = json!(true);
     }
-
-    let mut content = json!({
-        "size": req.response_size,
-        "mimeType": req.content_type,
-    });
-    if !resp_body.is_empty() {
-        if is_binary_body(&resp_body) {
-            content["text"] = json!(B64.encode(&resp_body));
-            content["encoding"] = json!("base64");
-        } else {
-            content["text"] = json!(String::from_utf8_lossy(&resp_body));
-        }
+    if req.request_body_decode_failed {
+        request_obj["_decodeFailed"] = json!(true);
     }
-
+    if req.response_body_decode_failed {
+        content["_decodeFailed"] = json!(true);
+    }
     json!({
         "startedDateTime": req.timestamp.to_rfc3339(),
         "time": req.duration.max(0),
@@ -169,11 +266,7 @@ fn build_har_entry(
             "bodySize": req.response_size,
         },
         "cache": {},
-        "timings": {
-            "send": 0,
-            "wait": req.duration.max(0),
-            "receive": 0,
-        }
+        "timings": har_timings(req),
     })
 }
 
@@ -182,4 +275,37 @@ fn status_text(code: i32) -> &'static str {
         .ok()
         .and_then(|s| s.canonical_reason())
         .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::CaptureTimings;
+
+    #[test]
+    fn missing_invalid_and_live_timings_never_turn_total_duration_into_wait() {
+        let mut req = CaptureRequest {
+            duration: 429,
+            ..Default::default()
+        };
+        let unknown = har_timings(&req);
+        assert_eq!(unknown["_mercuryUnattributed"], 429);
+        assert_eq!(unknown["wait"], 0);
+        let mut t = CaptureTimings {
+            send: 8,
+            wait: 100,
+            receive: 321,
+            ..Default::default()
+        };
+        req.timings = Some(t);
+        assert_eq!(har_timings(&req)["wait"], 100);
+        req.streaming = true;
+        assert_eq!(har_timings(&req), unknown);
+        req.streaming = false;
+        for invalid in [-1, 0, i64::MAX] {
+            t.receive = invalid;
+            req.timings = Some(t);
+            assert_eq!(har_timings(&req), unknown);
+        }
+    }
 }

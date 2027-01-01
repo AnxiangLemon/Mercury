@@ -20,6 +20,12 @@ pub struct ProxyConfig {
     pub bypass: String,
 }
 
+pub(crate) struct ProxyStatus {
+    pub(crate) state: &'static str,
+    pub(crate) server: String,
+    pub(crate) message: String,
+}
+
 // An absent registry value must be removed on rollback, not replaced by an
 // empty string or zero. Keep this distinction out of the public status DTO.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,13 +120,28 @@ struct Pending {
     // OS releases this lock even if the process is killed. Never delete the
     // lock file: another process might already have opened it.
     _lease: Option<File>,
-    active: bool,
+}
+
+#[derive(Default)]
+struct ProxyState {
+    pending: Option<Pending>,
+    // Recovery can fail before acquiring the journal lock or reading a Change.
+    // Keep the reason available even if no UI was listening during startup.
+    recovery_error: Option<String>,
+}
+
+impl ProxyState {
+    fn active(&self) -> Option<&Pending> {
+        self.pending
+            .as_ref()
+            .filter(|_| self.recovery_error.is_none())
+    }
 }
 
 pub struct SystemProxy {
     backend: Arc<dyn Backend>,
     journal: Option<PathBuf>,
-    pending: Mutex<Option<Pending>>,
+    state: Mutex<ProxyState>,
 }
 
 impl Default for SystemProxy {
@@ -165,12 +186,38 @@ impl SystemProxy {
         Self {
             backend,
             journal,
-            pending: Mutex::new(None),
+            state: Mutex::default(),
         }
     }
 
     pub fn read_current(&self) -> Result<ProxyConfig, String> {
         self.backend.read().map(Into::into)
+    }
+
+    pub(crate) fn status(&self) -> ProxyStatus {
+        let guard = self.state.lock();
+        let current = self.backend.read();
+        let (state, message) = match (&guard.recovery_error, &guard.pending, &current) {
+            (Some(error), _, _) => ("recoveryPending", format!("系统代理恢复未完成，{error}")),
+            (_, _, Err(error)) => ("unknown", format!("无法读取系统代理，{error}")),
+            (_, None, _) => ("inactive", String::new()),
+            (_, Some(pending), Ok(actual)) if *actual == pending.change.applied => {
+                ("active", String::new())
+            }
+            (_, _, Ok(actual)) if actual.enabled.unwrap_or_default() == 0 => {
+                ("changed", "系统代理已被关闭".into())
+            }
+            (_, Some(pending), Ok(actual)) if actual.server != pending.change.applied.server => {
+                let expected = pending.change.applied.server.as_deref().unwrap_or_default();
+                ("changed", format!("系统代理地址已变更，预期为 {expected}"))
+            }
+            _ => ("changed", "系统代理启用状态或绕过列表已变更".into()),
+        };
+        ProxyStatus {
+            state,
+            server: current.ok().and_then(|s| s.server).unwrap_or_default(),
+            message,
+        }
     }
 
     pub fn show_winhttp_proxy(&self) -> Result<String, String> {
@@ -214,10 +261,8 @@ impl SystemProxy {
             &format!("http={endpoint};https={endpoint}"),
             CAPTURE_BYPASS,
         );
-        let mut pending = self.pending.lock();
-        if let Some(previous) = pending.as_ref()
-            && previous.active
-        {
+        let mut state = self.state.lock();
+        if let Some(previous) = state.active() {
             return if previous.change.applied == applied && self.backend.read()? == applied {
                 Ok(())
             } else {
@@ -225,12 +270,14 @@ impl SystemProxy {
             };
         }
         // A failed rollback always has priority over a new session.
-        self.restore_locked(&mut pending)?;
+        self.restore_locked(&mut state)?;
         let lease = self.lock_journal()?;
         if let Some(path) = &self.journal
             && path.try_exists().map_err(|e| e.to_string())?
         {
-            return Err("上次系统代理配置尚未恢复，请先恢复".into());
+            let error = "上次系统代理配置尚未恢复，请先恢复";
+            state.recovery_error.get_or_insert_with(|| error.into());
+            return Err(error.into());
         }
         let original = self.backend.read()?;
         let change = Change { original, applied };
@@ -238,17 +285,14 @@ impl SystemProxy {
             let bytes = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
             mercury_core::atomic_write(path, &bytes)?;
         }
-        let state = pending.insert(Pending {
+        state.recovery_error = None;
+        let pending = state.pending.insert(Pending {
             change,
             _lease: lease,
-            active: false,
         });
-        match self.write_verified(&state.change.original, &state.change.applied) {
-            Ok(()) => {
-                state.active = true;
-                Ok(())
-            }
-            Err(error) => match self.restore_locked(&mut pending) {
+        match self.write_verified(&pending.change.original, &pending.change.applied) {
+            Ok(()) => Ok(()),
+            Err(error) => match self.restore_locked(&mut state) {
                 Ok(()) => Err(error),
                 Err(rollback) => Err(format!("{error}，回滚失败: {rollback}")),
             },
@@ -256,7 +300,7 @@ impl SystemProxy {
     }
 
     pub fn is_set(&self) -> bool {
-        self.pending.lock().is_some()
+        self.state.lock().pending.is_some()
     }
 
     // WinHTTP is a separate configuration. This WinINet manager never imports
@@ -265,18 +309,26 @@ impl SystemProxy {
         false
     }
 
-    fn restore_locked(&self, pending: &mut Option<Pending>) -> Result<(), String> {
-        let Some(state) = pending.as_mut() else {
+    fn restore_locked(&self, state: &mut ProxyState) -> Result<(), String> {
+        let Some(pending) = state.pending.as_ref() else {
             return Ok(());
         };
-        state.active = false;
+        let result = self.restore_change(&pending.change);
+        state.recovery_error = result.as_ref().err().cloned();
+        if result.is_ok() {
+            state.pending = None;
+        }
+        result
+    }
+
+    fn restore_change(&self, change: &Change) -> Result<(), String> {
         let current = self.backend.read()?;
-        let next = state.change.rollback(&current);
+        let next = change.rollback(&current);
         // If a notification failed after the last registry write, retry it
         // even when the registry already matches the original values.
         if next != current
-            || (current.server == state.change.original.server
-                && current.enabled == state.change.original.enabled)
+            || (current.server == change.original.server
+                && current.enabled == change.original.enabled)
         {
             self.write_verified(&current, &next)?;
         }
@@ -287,35 +339,51 @@ impl SystemProxy {
                 Err(err) => return Err(format!("清理代理恢复记录失败: {err}")),
             }
         }
-        *pending = None;
         Ok(())
     }
 
     pub fn restore(&self) -> Result<(), String> {
-        self.restore_locked(&mut self.pending.lock())
+        self.restore_locked(&mut self.state.lock())
     }
 
     /// Recover our own interrupted session only. Do not infer ownership from
     /// the address, the default port or a substring of another proxy's URI.
     pub fn recover_stale(&self) -> Result<(), String> {
-        let mut pending = self.pending.lock();
-        if let Some(state) = pending.as_ref() {
-            return if state.active {
-                Ok(())
+        self.recover(false)
+    }
+
+    pub(crate) fn retry_restore(&self) -> Result<(), String> {
+        self.recover(true)
+    }
+
+    fn recover(&self, manual: bool) -> Result<(), String> {
+        let mut state = self.state.lock();
+        if state.active().is_some() {
+            return if manual {
+                Err("系统代理正在使用，请先停止代理捕获".into())
             } else {
-                self.restore_locked(&mut pending)
+                Ok(())
             };
         }
+        if state.pending.is_none() {
+            let result = self.read_journal();
+            state.recovery_error = result.as_ref().err().cloned();
+            state.pending = result?;
+        }
+        self.restore_locked(&mut state)
+    }
+
+    fn read_journal(&self) -> Result<Option<Pending>, String> {
         let Some(path) = &self.journal else {
-            return Ok(());
+            return Ok(None);
         };
         if !path.try_exists().map_err(|e| e.to_string())? {
-            return Ok(());
+            return Ok(None);
         }
         let lease = self.lock_journal()?;
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(format!("读取系统代理恢复记录失败: {err}")),
         };
         let change: Change =
@@ -330,12 +398,10 @@ impl SystemProxy {
         {
             return Err("系统代理恢复记录与本应用配置不符".into());
         }
-        *pending = Some(Pending {
+        Ok(Some(Pending {
             change,
             _lease: lease,
-            active: false,
-        });
-        self.restore_locked(&mut pending)
+        }))
     }
 
     pub fn force_restore_if_stale(&self, _port: u16) {

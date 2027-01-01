@@ -12,6 +12,7 @@
             <span
               v-if="(item.key === 'tcp' && nicIsRunning) || (item.key === 'http' && httpCaptureActive)"
               class="view-dot running"
+              :class="{ 'has-warning': item.key === 'http' && proxyRef?.captureWarning }"
             />
           </template>
         </ModuleSubNav>
@@ -88,7 +89,7 @@
                 <p v-if="proxyIsRunning" class="settings-hint">捕获中不可改地址</p>
               </div>
               <div class="settings-divider" />
-              <el-button size="small" :disabled="!proxyIsRunning" @click="proxyRunDiagnose">
+              <el-button size="small" @click="proxyRunDiagnose">
                 <el-icon><FirstAidKit /></el-icon> 诊断
               </el-button>
               <el-button size="small" @click="openSniffSettings('upstream')">更多设置…</el-button>
@@ -133,7 +134,7 @@
               <el-button
                 type="primary"
                 :loading="transparentBusy"
-                :disabled="transparentBusy"
+                :disabled="transparentBusy || proxyRef?.restoreBusy"
                 @click="startTransparentAnalysis"
               >
                 <el-icon v-if="!transparentBusy"><VideoPlay /></el-icon>
@@ -208,6 +209,19 @@
         </template>
       </div>
     </header>
+
+    <div v-if="proxyRef?.captureWarning" class="capture-warning" role="alert">
+      <span>{{ proxyRef.captureWarning }}</span>
+      <el-button
+        v-if="proxyRef.canRetrySystemProxyRestore"
+        size="small"
+        :loading="proxyRef.restoreBusy"
+        @click="proxyRef.retrySystemProxyRestore()"
+      >重试恢复系统代理</el-button>
+      <el-button v-else-if="captureView !== 'http'" size="small" @click="captureView = 'http'">
+        查看代理
+      </el-button>
+    </div>
 
     <div class="workbench-subbar">
       <template v-if="captureView === 'http'">
@@ -766,6 +780,7 @@ const transparentTooltip = computed(() => {
 });
 
 const proxyStartDisabledReason = computed(() => {
+  if (proxyRef.value?.restoreBusy) return '请等待系统代理恢复完成';
   if (transparentIsRunning.value) return '请先停止透明捕获，再启动代理捕获';
   return '';
 });
@@ -906,3 +921,18 @@ const stopAnalysis = async () => {
   }
 };
 </script>
+
+<style scoped>
+.capture-warning {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--status-warning-bg);
+  color: var(--status-warning-fg);
+  border-bottom: 1px solid var(--status-warning-border);
+  font-size: var(--sniff-fs-xs, 12px);
+  overflow-wrap: anywhere;
+}
+.view-dot.has-warning { background: var(--el-color-warning); }
+</style>

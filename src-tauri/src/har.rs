@@ -96,6 +96,7 @@ struct Session {
     status_code: u16,
     timestamp: Option<String>,
     duration: Option<f64>,
+    timings: Option<BTreeMap<String, Value>>,
     content_type: Option<String>,
     response_size: Option<i64>,
 }
@@ -118,7 +119,7 @@ impl From<Session> for Entry {
                     mime_type: s.content_type,
                 }),
             },
-            timings: None,
+            timings: s.timings,
         }
     }
 }
@@ -195,6 +196,7 @@ fn summary((id, row): (usize, Entry)) -> Value {
         .unwrap_or_default();
     let phases: BTreeMap<_, _> = row
         .timings
+        .filter(|fields| !fields.contains_key("_mercuryUnattributed"))
         .unwrap_or_default()
         .into_iter()
         .filter(|(key, value)| {
@@ -256,12 +258,37 @@ mod tests {
         assert_eq!(result["entries"][0]["contentType"], "application/json");
         assert_eq!(result["entries"][0]["bytes"], 5);
         assert_eq!(result["entries"][0]["durationMs"], 13.0);
+        assert_eq!(result["entries"][0]["phases"], json!({}));
+        v["sessions"][0]["timings"] =
+            json!({"blocked":1,"send":2,"wait":4,"receive":6,"extra":"private"});
+        let result = parse_sample(&v).unwrap();
+        assert_eq!(
+            result["entries"][0]["phases"],
+            json!({"blocked":1,"send":2,"wait":4,"receive":6})
+        );
         assert!(!result.to_string().contains("private"));
         v["version"] = json!(99);
         assert!(parse_sample(&v).is_err());
         v["version"] = json!(3);
         v["exportSchema"] = json!("other");
         assert!(parse_sample(&v).is_err());
+    }
+
+    #[test]
+    fn an_unmeasured_phase_is_different_from_a_measured_zero() {
+        let mut entry = json!({"request":{"url":"https://example.invalid/","method":"GET"},
+            "response":{"status":200},"time":37,
+            "timings":{"send":0,"wait":0,"receive":0,"_mercuryUnattributed":37}});
+        let old = entry.clone();
+        entry["timings"] = json!({"send":0,"wait":12,"receive":25});
+        let data = json!({"log":{"entries":[old,entry]}});
+        let doc = parse("timing.har", &serde_json::to_vec(&data).unwrap()).unwrap();
+        assert_eq!(doc["entries"][0]["durationMs"], 37.0);
+        assert_eq!(doc["entries"][0]["phases"], json!({}));
+        assert_eq!(
+            doc["entries"][1]["phases"],
+            json!({"send":0,"wait":12,"receive":25})
+        );
     }
 
     #[test]

@@ -81,17 +81,27 @@ fn output_key(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let save = || -> std::io::Result<()> {
+    atomic_write_with(path, |file| file.write_all(bytes))
+}
+
+/// Write in the destination directory and replace the target only after all
+/// writes have succeeded. Callers using a buffered writer must flush it before
+/// returning so a failed flush cannot publish a partial file.
+pub fn atomic_write_with<T>(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<T>,
+) -> Result<T, String> {
+    let save = || -> std::io::Result<T> {
         let dir = path
             .parent()
             .filter(|v| !v.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(bytes)?;
+        let result = write(tmp.as_file_mut())?;
         tmp.as_file().sync_all()?;
         tmp.persist(path)?;
-        Ok(())
+        Ok(result)
     };
     save().map_err(|e| format!("保存 {} 失败：{e}", path.display()))
 }
@@ -99,6 +109,20 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_stream_preserves_target_and_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.json");
+        fs::write(&path, b"old").unwrap();
+        let result = atomic_write_with(&path, |file| {
+            file.write_all(b"part")?;
+            Err::<(), _>(std::io::Error::other("interrupted"))
+        });
+        assert!(result.unwrap_err().contains("interrupted"));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn grants_apply_only_to_files_selected_in_this_session() {
         let dir = tempfile::tempdir().unwrap();

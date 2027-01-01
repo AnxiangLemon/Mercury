@@ -1,5 +1,8 @@
+mod changes;
+mod export;
 pub mod har;
 pub mod search;
+mod ws_frames;
 
 use crate::types::{
     BODY_PREVIEW_LIMIT, CapturePage, CapturePartChunk, CaptureRequest, CaptureSummary,
@@ -14,7 +17,7 @@ use mercury_core::{Context, atomic_write};
 use parking_lot::RwLock;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -93,6 +96,14 @@ struct PersistedSession {
     #[serde(default)]
     response_body_truncated: bool,
     #[serde(default)]
+    request_body_decoded: bool,
+    #[serde(default)]
+    response_body_decoded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    request_body_decode_failed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    response_body_decode_failed: bool,
+    #[serde(default)]
     streaming: bool,
     status_code: i32,
     #[serde(default)]
@@ -103,6 +114,8 @@ struct PersistedSession {
     content_category: String,
     timestamp: DateTime<Utc>,
     duration: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timings: Option<crate::types::CaptureTimings>,
     #[serde(default)]
     tunneled: bool,
     #[serde(default)]
@@ -116,14 +129,20 @@ struct PersistedSession {
     request_size: usize,
     response_size: usize,
     total_size: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     req_body_b64: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     resp_body_b64: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ws_messages: Vec<PersistedWsFrame>,
     #[serde(default)]
     ws_message_count: usize,
+    #[serde(default)]
+    ws_revision: u64,
+    #[serde(default)]
+    ws_truncated_count: usize,
+    #[serde(default)]
+    ws_dropped_count: usize,
     #[serde(default)]
     dissect_status: String,
     #[serde(default)]
@@ -153,6 +172,12 @@ struct PersistSnapshot {
     sessions: Vec<PersistedSession>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionSource {
+    Database,
+    Snapshot,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 struct HistoryPolicy {
@@ -179,6 +204,7 @@ pub struct CaptureStore {
     db: Mutex<Option<Connection>>,
     body_dir: PathBuf,
     sessions: RwLock<StoreState>,
+    changes: parking_lot::Mutex<changes::ChangeLog>,
     seq_counter: AtomicU64,
     store_bytes: AtomicI64,
     // Serialize policy changes with admission, file writes and SQLite commits.
@@ -259,6 +285,7 @@ impl CaptureStore {
             db: Mutex::new(db_conn),
             body_dir,
             sessions: RwLock::new(StoreState::default()),
+            changes: parking_lot::Mutex::new(changes::ChangeLog::default()),
             seq_counter: AtomicU64::new(0),
             store_bytes: AtomicI64::new(0),
             writer: parking_lot::Mutex::new(policy),
@@ -406,7 +433,14 @@ impl CaptureStore {
         };
         if !removed.is_empty() {
             self.commit_pruning(None, &removed)?;
-            let rows = self.sessions.write().remove_pruned(&removed);
+            let rows = {
+                let mut st = self.sessions.write();
+                let rows = st.remove_pruned(&removed);
+                for req in &rows {
+                    self.note_change(&req.id);
+                }
+                rows
+            };
             for row in &rows {
                 self.store_bytes
                     .fetch_sub(row.stored_bytes, Ordering::Relaxed);
@@ -433,13 +467,93 @@ impl CaptureStore {
         Ok(name)
     }
 
+    // Every staged file has a fresh name. Publish its reference only on commit,
+    // and discard just this operation's files on any write or transaction error.
+    fn with_staged_bodies(
+        &self,
+        write: impl FnOnce(&mut Vec<String>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut created = Vec::new();
+        if let Err(err) = write(&mut created) {
+            for name in created {
+                let _ = fs::remove_file(self.body_dir.join(name));
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn spill_large_bodies(
+        &self,
+        req: &mut CaptureRequest,
+        created: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if req.memory_only_bodies {
+            return Ok(());
+        }
+        if req.req_body_file.is_none() && req.req_body_raw.len() > BODY_PREVIEW_LIMIT {
+            let file = self.spill_body_file("req", &req.req_body_raw)?;
+            created.push(file.clone());
+            req.request_body = encode_body_preview(&req.req_body_raw);
+            req.request_body_binary = is_binary_body(&req.req_body_raw);
+            req.request_body_lazy = true;
+            req.req_body_file = Some(file);
+            req.body_file_bytes += req.req_body_raw.len();
+            req.req_body_raw = Vec::new();
+        }
+        if req.resp_body_file.is_none() && req.resp_body_raw.len() > BODY_PREVIEW_LIMIT {
+            let file = self.spill_body_file("resp", &req.resp_body_raw)?;
+            created.push(file.clone());
+            req.response_body = encode_body_preview(&req.resp_body_raw);
+            req.response_body_binary = is_binary_body(&req.resp_body_raw);
+            req.response_body_lazy = true;
+            req.resp_body_file = Some(file);
+            req.body_file_bytes += req.resp_body_raw.len();
+            req.resp_body_raw = Vec::new();
+        }
+        Ok(())
+    }
+
     pub fn upsert(&self, req: CaptureRequest) -> Option<CaptureSummary> {
-        self.store_request(req, false)
+        self.store_request(req, false, self.writer.lock())
     }
 
     /// Finalize a live stream only if it hasn't been deleted, cleared or pruned.
     pub fn update_existing(&self, req: CaptureRequest) -> Option<CaptureSummary> {
-        self.store_request(req, true)
+        self.store_request(req, true, self.writer.lock())
+    }
+
+    /// Replace a live stream's response using the latest upload and body policy.
+    /// The callback only assigns the already prepared final response.
+    pub(crate) fn finish_stream(
+        &self,
+        id: &str,
+        seq: i64,
+        finish: impl FnOnce(&mut CaptureRequest),
+    ) -> Option<CaptureSummary> {
+        // Pin the session and its body-file ownership through commit. Disabling
+        // persistence can otherwise move a large upload back into memory here.
+        let policy = self.writer.lock();
+        let mut req = {
+            let mut st = self.sessions.write();
+            let row = st.by_id.get_mut(id)?;
+            if row.seq != seq || !row.streaming {
+                return None;
+            }
+            // Don't copy the outgoing sample just to overwrite it. Keep it in
+            // the live row for readers and for the existing quota fallback.
+            let raw = std::mem::take(&mut row.resp_body_raw);
+            let preview = std::mem::take(&mut row.response_body);
+            let req = row.clone();
+            row.resp_body_raw = raw;
+            row.response_body = preview;
+            req
+        };
+        finish(&mut req);
+        if req.id != id || req.seq != seq {
+            return None;
+        }
+        self.store_request(req, true, policy)
     }
 
     fn fits_budget(&self, old: i64, new: i64) -> bool {
@@ -451,9 +565,9 @@ impl CaptureStore {
         &self,
         mut req: CaptureRequest,
         existing_only: bool,
+        policy: parking_lot::MutexGuard<'_, HistoryPolicy>,
     ) -> Option<CaptureSummary> {
-        let policy = self.writer.lock();
-        let (old_bytes, finalizing, pruned) = {
+        let (old_bytes, finalizing, pruned, replace_frames) = {
             let state = self.sessions.read();
             let old = state.by_id.get(&req.id);
             if old.is_none() && existing_only {
@@ -499,10 +613,15 @@ impl CaptureStore {
                 credit,
                 existing_only && old.is_some_and(|r| r.streaming),
                 pruned,
+                old.is_some_and(|r| !r.ws_messages.is_empty()),
             )
         };
+        if req.ws_messages.len() > ws_frames::MAX_RETAINED {
+            return None;
+        }
+        ws_frames::prepare_full(&mut req).ok()?;
         req.body_file_bytes = self.file_bytes(&req);
-        req.stored_bytes = req.estimate_stored_bytes();
+        req.stored_bytes = req.stored_bytes_with_ws(req.ws_retained_bytes);
         let over_quota = !self.fits_budget(old_bytes, req.stored_bytes);
         if finalizing {
             let st = self.sessions.read();
@@ -541,45 +660,24 @@ impl CaptureStore {
         }
 
         if self.load_error.read().is_empty() {
-            let mut created = Vec::new();
-            let result = (|| {
-                if !req.memory_only_bodies {
-                    if req.req_body_file.is_none() && req.req_body_raw.len() > BODY_PREVIEW_LIMIT {
-                        let file = self.spill_body_file("req", &req.req_body_raw)?;
-                        created.push(file.clone());
-                        req.request_body = encode_body_preview(&req.req_body_raw);
-                        req.request_body_binary = is_binary_body(&req.req_body_raw);
-                        req.request_body_lazy = true;
-                        req.req_body_file = Some(file);
-                        req.body_file_bytes += req.req_body_raw.len();
-                        req.req_body_raw = Vec::new();
-                    }
-                    if req.resp_body_file.is_none() && req.resp_body_raw.len() > BODY_PREVIEW_LIMIT
-                    {
-                        let file = self.spill_body_file("resp", &req.resp_body_raw)?;
-                        created.push(file.clone());
-                        req.response_body = encode_body_preview(&req.resp_body_raw);
-                        req.response_body_binary = is_binary_body(&req.resp_body_raw);
-                        req.response_body_lazy = true;
-                        req.resp_body_file = Some(file);
-                        req.body_file_bytes += req.resp_body_raw.len();
-                        req.resp_body_raw = Vec::new();
-                    }
-                }
+            let result = self.with_staged_bodies(|created| {
+                self.spill_large_bodies(&mut req, created)?;
                 if pruned.is_empty() {
-                    self.persist_one(&req, !req.memory_only_bodies)
+                    self.persist_one(
+                        &req,
+                        !req.memory_only_bodies,
+                        replace_frames || !req.ws_messages.is_empty(),
+                    )
                 } else {
                     self.commit_pruning(Some(&req), &pruned)
                 }
-            })();
+            });
             if let Err(err) = result {
-                for name in created {
-                    let _ = fs::remove_file(self.body_dir.join(name));
-                }
                 let summary = if finalizing {
                     let mut st = self.sessions.write();
                     let prev = st.by_id.get_mut(&req.id)?;
                     finish_truncated(prev, &req);
+                    prev.revision = self.note_change(&prev.id);
                     Some(prev.to_summary())
                 } else {
                     None
@@ -589,10 +687,14 @@ impl CaptureStore {
                 return summary;
             }
         }
-        let summary = req.to_summary();
-        let (old, evicted) = {
+        let (old, evicted, summary) = {
             let mut st = self.sessions.write();
             let evicted = st.remove_pruned(&pruned);
+            for victim in &evicted {
+                self.note_change(&victim.id);
+            }
+            req.revision = self.note_change(&req.id);
+            let summary = req.to_summary();
             let new_bytes = req.stored_bytes;
             let key = req.id.clone();
             if let Some(prev) = st.by_id.get_mut(&key) {
@@ -607,7 +709,7 @@ impl CaptureStore {
             }
             self.store_bytes
                 .fetch_add(new_bytes - old_bytes, Ordering::Relaxed);
-            (st.by_id.insert(key, req), evicted)
+            (st.by_id.insert(key, req), evicted, summary)
         };
         if let Some(old) = old {
             self.remove_body_files(&old);
@@ -675,41 +777,8 @@ impl CaptureStore {
         req.response_size = wire_bytes;
         req.total_size = req.request_size.saturating_add(wire_bytes);
         req.response_body_truncated = truncated;
+        req.revision = self.note_change(&req.id);
         Some(req.to_summary())
-    }
-
-    pub fn append_ws_frame(&self, id: &str, frame: WsFrame) -> Option<CaptureSummary> {
-        const MAX_WS_FRAMES: usize = 2000;
-        let policy = self.writer.lock();
-        let mut st = self.sessions.write();
-        let req = st.by_id.get_mut(id)?;
-        let size = frame.size;
-        let from_client = frame.from_client;
-        let removed = (req.ws_messages.len() >= MAX_WS_FRAMES).then(|| req.ws_messages.remove(0));
-        req.ws_messages.push(frame);
-        let new_bytes = req.estimate_stored_bytes();
-        if !self.fits_budget(req.stored_bytes, new_bytes) {
-            req.ws_messages.pop();
-            if let Some(old) = removed {
-                req.ws_messages.insert(0, old);
-            }
-            return None;
-        }
-        req.ws_message_count = req.ws_message_count.saturating_add(1);
-        req.ws_revision = req.ws_revision.saturating_add(1);
-        if from_client {
-            req.request_size = req.request_size.saturating_add(size);
-        } else {
-            req.response_size = req.response_size.saturating_add(size);
-        }
-        req.total_size = req.request_size.saturating_add(req.response_size);
-        self.store_bytes
-            .fetch_add(new_bytes - req.stored_bytes, Ordering::Relaxed);
-        req.stored_bytes = new_bytes;
-        let summary = req.to_summary();
-        drop(st);
-        self.persist_update(id, policy);
-        Some(summary)
     }
 
     pub fn patch_dissect(&self, id: &str, patch: DissectPatch) -> Option<CaptureSummary> {
@@ -737,6 +806,7 @@ impl CaptureStore {
         if let Some(frames) = patch.frames {
             req.dissect_frames = frames;
         }
+        req.revision = self.note_change(&req.id);
         let summary = req.to_summary();
         drop(st);
         self.persist_update(id, policy);
@@ -747,12 +817,9 @@ impl CaptureStore {
         if !self.load_error.read().is_empty() {
             return;
         }
-        let result = self
-            .sessions
-            .read()
-            .by_id
-            .get(id)
-            .map(|req| self.persist_one(req, policy.persist_bodies && !req.memory_only_bodies));
+        let result = self.sessions.read().by_id.get(id).map(|req| {
+            self.persist_one(req, policy.persist_bodies && !req.memory_only_bodies, false)
+        });
         drop(policy);
         if let Some(Err(err)) = result {
             self.ctx.emit("sniff-capture-warn", serde_json::json!(err));
@@ -798,6 +865,7 @@ impl CaptureStore {
             items: page_items,
             has_more,
             next_before,
+            revision: self.revision(),
         }
     }
 
@@ -818,14 +886,35 @@ impl CaptureStore {
     }
 
     pub fn get_detail(&self, id: &str) -> Result<CaptureRequest, String> {
-        let mut cp = self
-            .sessions
-            .read()
-            .by_id
-            .get(id)
-            .cloned()
+        let cp = self
+            .get_raw_session(id)
             .ok_or_else(|| "会话不存在或已过期".to_owned())?;
+        Ok(Self::detail(cp))
+    }
 
+    pub(crate) fn get_detail_without_ws(&self, id: &str) -> Result<CaptureRequest, String> {
+        // Keep the potentially large frame ring out of the initial detail IPC.
+        let st = self.sessions.read();
+        let row = st.by_id.get(id).ok_or("会话不存在或已过期")?;
+        let cp = if row.ws_messages.is_empty() {
+            let cp = row.clone();
+            drop(st);
+            cp
+        } else {
+            drop(st);
+            // Only WS sessions need a short write guard to keep the ring's
+            // move/clone/restore invisible to other readers.
+            let mut st = self.sessions.write();
+            let row = st.by_id.get_mut(id).ok_or("会话不存在或已过期")?;
+            let frames = std::mem::take(&mut row.ws_messages);
+            let cp = row.clone();
+            row.ws_messages = frames;
+            cp
+        };
+        Ok(Self::detail(cp))
+    }
+
+    fn detail(mut cp: CaptureRequest) -> CaptureRequest {
         // Populate text previews and inline raw/hex when below inline threshold
         let req_len = if cp.req_body_file.is_some() {
             cp.request_size
@@ -890,14 +979,15 @@ impl CaptureStore {
         }
 
         for fr in &mut cp.ws_messages {
-            if fr.size > DETAIL_INLINE_BODY_LIMIT {
+            if fr.size > DETAIL_INLINE_BODY_LIMIT || fr.content_raw.len() > DETAIL_INLINE_BODY_LIMIT
+            {
                 fr.content_hex.clear();
             } else if fr.content_hex.is_empty() && !fr.content_raw.is_empty() {
                 fr.content_hex = hex::encode(&fr.content_raw);
             }
         }
 
-        Ok(cp)
+        cp
     }
 
     pub fn read_body_bytes(
@@ -1121,17 +1211,19 @@ impl CaptureStore {
                 })
             }
             "ws-hex" => {
-                let frame = req
+                let pos = req
                     .ws_messages
-                    .iter()
-                    .find(|m| m.index == index)
-                    .ok_or_else(|| "WebSocket 帧不存在".to_owned())?;
-                let raw: Vec<u8> = if !frame.content_raw.is_empty() {
-                    frame.content_raw.clone()
+                    .binary_search_by_key(&index, |m| m.index)
+                    .map_err(|_| "WebSocket 帧不存在".to_owned())?;
+                let frame = &req.ws_messages[pos];
+                let decoded;
+                let raw = if !frame.content_raw.is_empty() {
+                    frame.content_raw.as_slice()
                 } else if !frame.content_hex.is_empty() {
-                    hex::decode(&frame.content_hex).unwrap_or_default()
+                    decoded = hex::decode(&frame.content_hex).unwrap_or_default();
+                    decoded.as_slice()
                 } else {
-                    frame.text.as_bytes().to_vec()
+                    frame.text.as_bytes()
                 };
                 let total = raw.len() as u64;
                 if offset_u64 >= total {
@@ -1171,6 +1263,7 @@ impl CaptureStore {
                 return false;
             };
             st.order.retain(|x| x != id);
+            self.note_change(id);
             self.store_bytes
                 .fetch_sub(req.stored_bytes, Ordering::Relaxed);
             req
@@ -1189,38 +1282,10 @@ impl CaptureStore {
             let mut st = self.sessions.write();
             st.by_id.clear();
             st.order.clear();
+            self.note_reset();
         }
         self.store_bytes.store(0, Ordering::Relaxed);
         self.clear_body_files()
-    }
-
-    pub fn write_snapshot_to_file(
-        &self,
-        path: &Path,
-        ids: Option<&[String]>,
-    ) -> Result<usize, String> {
-        let sessions: Vec<PersistedSession> = {
-            let st = self.sessions.read();
-            let list: Vec<&CaptureRequest> = match ids {
-                Some(filter) => filter.iter().filter_map(|id| st.by_id.get(id)).collect(),
-                None => st.order.iter().filter_map(|id| st.by_id.get(id)).collect(),
-            };
-            list.into_iter()
-                .map(|r| self.to_persisted(r, true, true))
-                .collect()
-        };
-        let count = sessions.len();
-        let snap = PersistSnapshot {
-            export_schema: EXPORT_SCHEMA_SNIFF.into(),
-            version: PERSIST_VERSION,
-            saved_at: Utc::now(),
-            seq_counter: self.seq_counter.load(Ordering::Relaxed),
-            sessions,
-        };
-        let bytes =
-            serde_json::to_vec_pretty(&snap).map_err(|e| format!("序列化会话快照失败：{e}"))?;
-        atomic_write(path, &bytes)?;
-        Ok(count)
     }
 
     pub fn read_snapshot_from_file(&self, path: &Path) -> Result<(usize, bool), String> {
@@ -1228,22 +1293,106 @@ impl CaptureStore {
         let trimmed = raw.trim_start_matches('\u{feff}').trim();
         let snap: PersistSnapshot =
             serde_json::from_str(trimmed).map_err(|e| format!("会话 JSON 格式无效：{e}"))?;
+        drop(raw);
         if snap.export_schema != EXPORT_SCHEMA_SNIFF || snap.version != PERSIST_VERSION {
             return Err("仅支持 Mercury v3 抓包会话 JSON（mercury-sniff-sessions）".into());
         }
-        self.clear()?;
-        let mut imported = 0usize;
-        let mut truncated = false;
-        for ps in snap.sessions {
-            let req = self.restore_persisted_session(ps);
-            if self.upsert(req).is_some() {
-                imported += 1;
-            } else {
-                truncated = true;
-                break;
+        let imported = self.replace_snapshot(snap, MAX_CAPTURE_STORE_BYTES)?;
+        // Keep the v3 caller contract, but never publish a partial import.
+        Ok((imported, false))
+    }
+
+    fn replace_snapshot(&self, mut snap: PersistSnapshot, max_bytes: i64) -> Result<usize, String> {
+        let policy = self.writer.lock();
+        let err = self.history_load_error();
+        if !err.is_empty() {
+            return Err(format!("抓包历史不可用，未替换会话：{err}"));
+        }
+        let count = snap.sessions.len();
+        if count > MAX_CAPTURE_SESSIONS {
+            return Err(format!(
+                "导入的 {count} 条会话超过上限 {MAX_CAPTURE_SESSIONS}，原历史未更改"
+            ));
+        }
+        if policy.limit > 0 && count > policy.limit {
+            return Err(format!(
+                "导入的 {count} 条会话超过当前保留条数 {}，请先调整保留条数。原历史未更改",
+                policy.limit
+            ));
+        }
+
+        // Pagination needs unique, positive sequence numbers. As with upsert,
+        // assign missing numbers locally without advancing the live sequence.
+        let bad_seq = "快照中的会话序号无效";
+        let mut high = i64::try_from(snap.seq_counter).map_err(|_| bad_seq)?;
+        for row in &snap.sessions {
+            high = high.max(row.seq);
+        }
+        for row in &mut snap.sessions {
+            if row.seq <= 0 {
+                high = high.checked_add(1).ok_or(bad_seq)?;
+                row.seq = high;
             }
         }
-        Ok((imported, truncated))
+        if high == i64::MAX {
+            return Err(bad_seq.into());
+        }
+        snap.sessions.sort_unstable_by_key(|r| r.seq);
+        if snap
+            .sessions
+            .windows(2)
+            .any(|rows| rows[0].seq == rows[1].seq)
+        {
+            return Err("快照中存在重复的会话序号".into());
+        }
+
+        let mut next = StoreState::default();
+        let mut bytes = 0i64;
+        self.with_staged_bodies(|created| {
+            for row in snap.sessions {
+                if row.id.trim().is_empty() || next.by_id.contains_key(&row.id) {
+                    return Err("快照中的会话标识为空或重复".into());
+                }
+                let mut req = self.restore_persisted_session(row, SessionSource::Snapshot)?;
+                bytes = bytes.saturating_add(req.stored_bytes);
+                if bytes > max_bytes {
+                    return Err("导入会话超过存储配额，原历史未更改".into());
+                }
+                req.memory_only_bodies = !policy.persist_bodies;
+                self.spill_large_bodies(&mut req, created)?;
+                next.order.push(req.id.clone());
+                next.by_id.insert(req.id.clone(), req);
+            }
+            let mut guard = self.db.lock().map_err(|_| "数据库锁异常")?;
+            let conn = guard.as_mut().ok_or("会话数据库未打开")?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM sessions", [])
+                .map_err(|e| format!("替换历史会话失败：{e}"))?;
+            for id in &next.order {
+                self.write_session(&tx, &next.by_id[id], policy.persist_bodies)?;
+            }
+            let written: usize = tx
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+                .map_err(|e| format!("核对导入条数失败：{e}"))?;
+            if written != count {
+                return Err("导入条数不一致，原历史未更改".into());
+            }
+            tx.commit().map_err(|e| format!("提交导入会话失败：{e}"))
+        })?;
+
+        // Commit is the last fallible step. No old file is shared with the new
+        // rows, even when importing over the same session IDs.
+        let previous = {
+            let mut current = self.sessions.write();
+            self.seq_counter.fetch_max(high as u64, Ordering::Relaxed);
+            self.store_bytes.store(bytes, Ordering::Relaxed);
+            self.note_reset();
+            std::mem::replace(&mut *current, next)
+        };
+        for req in previous.by_id.values() {
+            self.remove_body_files(req);
+        }
+        Ok(count)
     }
 
     fn commit_pruning(
@@ -1320,24 +1469,31 @@ impl CaptureStore {
                 // more than the admitted file size, even if a file grew later.
                 let remaining = MAX_CAPTURE_STORE_BYTES.saturating_sub(total).max(0) as usize;
                 let mut budget = remaining.min(req.body_file_bytes);
-                let mut recover = |name: String| -> Vec<u8> {
+                let mut recover = |name: String, truncated: &mut bool| -> Vec<u8> {
                     let mut body = Vec::new();
-                    if File::open(self.body_dir.join(name))
-                        .and_then(|f| f.take(budget as u64).read_to_end(&mut body))
-                        .is_err()
-                    {
+                    let read = File::open(self.body_dir.join(name)).and_then(|file| {
+                        let len = file.metadata()?.len();
+                        file.take(budget as u64).read_to_end(&mut body)?;
+                        Ok(len)
+                    });
+                    let Ok(len) = read else {
+                        *truncated = true;
                         return Vec::new();
-                    }
+                    };
+                    // A decoded file can be shorter than its encoded wire size.
+                    *truncated |= (body.len() as u64) < len;
                     budget -= body.len();
                     body
                 };
                 if let Some(name) = req.req_body_file.take() {
-                    req.req_body_raw = recover(name);
-                    req.request_body_truncated |= req.req_body_raw.len() < req.request_size;
+                    req.req_body_raw = recover(name, &mut req.request_body_truncated);
+                    req.request_body_truncated |=
+                        !req.request_body_decoded && req.req_body_raw.len() < req.request_size;
                 }
                 if let Some(name) = req.resp_body_file.take() {
-                    req.resp_body_raw = recover(name);
-                    req.response_body_truncated |= req.resp_body_raw.len() < req.response_size;
+                    req.resp_body_raw = recover(name, &mut req.response_body_truncated);
+                    req.response_body_truncated |=
+                        !req.response_body_decoded && req.resp_body_raw.len() < req.response_size;
                 }
                 req.body_file_bytes = 0;
                 req.stored_bytes = req.estimate_stored_bytes();
@@ -1352,6 +1508,8 @@ impl CaptureStore {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         // Redact all durable rows, including any not present in the live view.
         // Never discard session metadata or reinsert a deleted session.
+        tx.execute("DELETE FROM ws_frames", [])
+            .map_err(|e| format!("清理 WebSocket 历史消息失败：{e}"))?;
         let ids = tx
             .prepare("SELECT id FROM sessions")
             .and_then(|mut stmt| {
@@ -1375,7 +1533,8 @@ impl CaptureStore {
                 if ps.id != id {
                     return Err("历史会话标识不匹配".into());
                 }
-                self.write_session(&tx, &self.restore_persisted_session(ps), false)?;
+                let req = self.restore_persisted_session(ps, SessionSource::Database)?;
+                self.write_session(&tx, &req, false)?;
             }
         }
         tx.commit().map_err(|e| format!("清理会话正文失败：{e}"))?;
@@ -1398,42 +1557,117 @@ impl CaptureStore {
         }
     }
 
-    fn persist_one(&self, req: &CaptureRequest, include_bodies: bool) -> Result<(), String> {
-        let guard = self.db.lock().map_err(|_| "数据库锁异常".to_owned())?;
-        let conn = guard.as_ref().ok_or("会话数据库未打开")?;
-        self.write_session(conn, req, include_bodies)
+    fn persist_one(
+        &self,
+        req: &CaptureRequest,
+        include_bodies: bool,
+        replace_frames: bool,
+    ) -> Result<(), String> {
+        let mut guard = self.db.lock().map_err(|_| "数据库锁异常".to_owned())?;
+        let conn = guard.as_mut().ok_or("会话数据库未打开")?;
+        if !replace_frames {
+            return Self::write_metadata(
+                conn,
+                req,
+                req.to_summary(),
+                req.stored_bytes,
+                include_bodies,
+            );
+        }
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM ws_frames WHERE session_id = ?1", [&req.id])
+            .map_err(|e| format!("替换 WebSocket 消息失败：{e}"))?;
+        self.write_session(&tx, req, include_bodies)?;
+        tx.commit().map_err(|e| format!("提交会话失败：{e}"))
     }
 
+    /// Full replacements only. Live frame appends and dissection updates never
+    /// re-encode a previously stored WebSocket payload.
     fn write_session(
         &self,
         conn: &Connection,
         req: &CaptureRequest,
         include_bodies: bool,
     ) -> Result<(), String> {
-        let ps = self.to_persisted(req, include_bodies, false);
-        let mut summary = req.to_summary();
-        if !include_bodies {
-            summary.dissect_summary.clear();
+        Self::write_metadata(
+            conn,
+            req,
+            req.to_summary(),
+            req.stored_bytes,
+            include_bodies,
+        )?;
+        if include_bodies && !req.ws_messages.is_empty() {
+            ws_frames::insert(conn, &req.id, &req.ws_messages)?;
         }
+        Ok(())
+    }
+
+    fn write_metadata(
+        conn: &Connection,
+        req: &CaptureRequest,
+        mut summary: CaptureSummary,
+        stored_bytes: i64,
+        include_bodies: bool,
+    ) -> Result<(), String> {
+        let mut ps = Self::persisted_metadata(req, include_bodies);
+        if include_bodies {
+            if let Some(file) = &req.req_body_file {
+                ps.request_body_on_disk = true;
+                ps.request_file.clone_from(file);
+            } else {
+                ps.req_body_b64 = B64.encode(&req.req_body_raw);
+            }
+            if let Some(file) = &req.resp_body_file {
+                ps.response_body_on_disk = true;
+                ps.response_file.clone_from(file);
+            } else {
+                ps.resp_body_b64 = B64.encode(&req.resp_body_raw);
+            }
+        } else {
+            summary.dissect_summary.clear();
+            summary.ws_retained_count = 0;
+        }
+        // The batch summary contains the pending counters. Publish changes to
+        // the live ring only once both this row and its new frames have committed.
+        ps.request_size = summary.request_size;
+        ps.response_size = summary.response_size;
+        ps.total_size = summary.total_size;
+        ps.ws_message_count = summary.ws_message_count;
+        ps.ws_truncated_count = summary.ws_truncated_count;
+        ps.ws_dropped_count = summary.ws_dropped_count;
+        ps.ws_revision = summary.ws_revision;
+        summary.revision = 0;
         let summary_json =
             serde_json::to_vec(&summary).map_err(|e| format!("序列化摘要失败：{e}"))?;
         let detail_json = serde_json::to_vec(&ps).map_err(|e| format!("序列化详情失败：{e}"))?;
-        let retained = if include_bodies {
-            req.stored_bytes
-        } else {
-            256
-        };
-        conn.execute(
-            "INSERT OR REPLACE INTO sessions (id, seq, host, stored_bytes, summary_json, detail_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![req.id, req.seq, req.host, retained, summary_json, detail_json],
-        )
-        .map_err(|e| format!("写入会话数据库失败：{e}"))?;
+        let retained = if include_bodies { stored_bytes } else { 256 };
+        // SQLite REPLACE would first DELETE the parent, cascading to all frames.
+        let written = conn
+            .execute(
+                "INSERT INTO sessions (id, seq, host, stored_bytes, summary_json, detail_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, host=excluded.host,
+             stored_bytes=excluded.stored_bytes, summary_json=excluded.summary_json,
+             detail_json=excluded.detail_json",
+                params![
+                    req.id,
+                    req.seq,
+                    req.host,
+                    retained,
+                    summary_json,
+                    detail_json
+                ],
+            )
+            .map_err(|e| format!("写入会话数据库失败：{e}"))?;
+        if written != 1 {
+            return Err("未能完整写入会话记录".into());
+        }
         Ok(())
     }
 
     fn restore_from_db(&self, persist_bodies: bool) -> Result<(), String> {
-        let guard = self.db.lock().map_err(|_| "数据库锁异常".to_owned())?;
-        let Some(conn) = guard.as_ref() else {
+        let mut guard = self.db.lock().map_err(|_| "数据库锁异常".to_owned())?;
+        let Some(conn) = guard.as_mut() else {
             return Ok(());
         };
         let mut stmt = conn
@@ -1444,20 +1678,36 @@ impl CaptureStore {
             .map_err(|e| format!("读取历史会话失败：{e}"))?;
         // Avoid retaining a second, encoded copy of the entire database in RAM.
         let mut st = StoreState::default();
+        let mut legacy = Vec::new();
         let mut max_seq = 0u64;
         let mut total_bytes = 0i64;
         for row in iter {
             let blob = row.map_err(|e| format!("读取会话行失败：{e}"))?;
             let ps = serde_json::from_slice::<PersistedSession>(&blob)
                 .map_err(|e| format!("解析历史会话失败：{e}"))?;
-            let mut req = self.restore_persisted_session(ps);
+            let mut req = self.restore_persisted_session(ps, SessionSource::Database)?;
             if !persist_bodies {
                 redact_for_no_body(&mut req);
+            } else if !req.ws_messages.is_empty() {
+                legacy.push(req.id.clone());
+            } else if req.ws_message_count > 0 {
+                ws_frames::load(conn, &mut req)?;
             }
             max_seq = max_seq.max(req.seq.max(0) as u64);
             total_bytes = total_bytes.saturating_add(req.stored_bytes);
             st.order.push(req.id.clone());
             st.by_id.insert(req.id.clone(), req);
+        }
+        drop(stmt);
+        // Upgrade only legacy rows with embedded messages. Both representations
+        // switch together, even if a write fails partway through the migration.
+        if !legacy.is_empty() {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for id in legacy {
+                self.write_session(&tx, &st.by_id[&id], true)?;
+            }
+            tx.commit()
+                .map_err(|e| format!("迁移 WebSocket 历史消息失败：{e}"))?;
         }
         *self.sessions.write() = st;
         self.seq_counter.store(max_seq, Ordering::Relaxed);
@@ -1465,12 +1715,7 @@ impl CaptureStore {
         Ok(())
     }
 
-    fn to_persisted(
-        &self,
-        req: &CaptureRequest,
-        include_bodies: bool,
-        embed_disk_bodies: bool,
-    ) -> PersistedSession {
+    fn persisted_metadata(req: &CaptureRequest, include_bodies: bool) -> PersistedSession {
         let mut headers = req.headers.clone();
         let mut resp_headers = req.response_headers.clone();
         if !include_bodies {
@@ -1485,55 +1730,6 @@ impl CaptureStore {
                 }
             }
         }
-
-        let (req_b64, req_on_disk, req_file) = if !include_bodies {
-            (String::new(), false, String::new())
-        } else if let Some(ref fname) = req.req_body_file {
-            if embed_disk_bodies {
-                let bytes = fs::read(self.body_dir.join(fname)).unwrap_or_default();
-                (B64.encode(bytes), false, String::new())
-            } else {
-                (String::new(), true, fname.clone())
-            }
-        } else {
-            (B64.encode(&req.req_body_raw), false, String::new())
-        };
-
-        let (resp_b64, resp_on_disk, resp_file) = if !include_bodies {
-            (String::new(), false, String::new())
-        } else if let Some(ref fname) = req.resp_body_file {
-            if embed_disk_bodies {
-                let bytes = fs::read(self.body_dir.join(fname)).unwrap_or_default();
-                (B64.encode(bytes), false, String::new())
-            } else {
-                (String::new(), true, fname.clone())
-            }
-        } else {
-            (B64.encode(&req.resp_body_raw), false, String::new())
-        };
-
-        let ws_messages = if include_bodies {
-            req.ws_messages
-                .iter()
-                .map(|m| PersistedWsFrame {
-                    index: m.index,
-                    frame_type: m.frame_type,
-                    from_client: m.from_client,
-                    timestamp: m.timestamp,
-                    size: m.size,
-                    text: m.text.clone(),
-                    binary: m.binary,
-                    truncated: m.truncated,
-                    content_b64: if !m.content_raw.is_empty() {
-                        B64.encode(&m.content_raw)
-                    } else {
-                        String::new()
-                    },
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         PersistedSession {
             id: req.id.clone(),
@@ -1559,16 +1755,20 @@ impl CaptureStore {
             },
             request_raw: String::new(),
             response_raw: String::new(),
-            request_body_on_disk: req_on_disk,
-            response_body_on_disk: resp_on_disk,
-            request_file: req_file,
-            response_file: resp_file,
+            request_body_on_disk: false,
+            response_body_on_disk: false,
+            request_file: String::new(),
+            response_file: String::new(),
             request_body_lazy: include_bodies && req.request_body_lazy,
             response_body_lazy: include_bodies && req.response_body_lazy,
             request_body_binary: req.request_body_binary,
             response_body_binary: req.response_body_binary,
             request_body_truncated: req.request_body_truncated,
             response_body_truncated: req.response_body_truncated,
+            request_body_decoded: include_bodies && req.request_body_decoded,
+            response_body_decoded: include_bodies && req.response_body_decoded,
+            request_body_decode_failed: include_bodies && req.request_body_decode_failed,
+            response_body_decode_failed: include_bodies && req.response_body_decode_failed,
             streaming: req.streaming,
             status_code: req.status_code,
             status_class: req.status_class.clone(),
@@ -1576,6 +1776,7 @@ impl CaptureStore {
             content_category: req.content_category.clone(),
             timestamp: req.timestamp,
             duration: req.duration,
+            timings: req.timings,
             tunneled: req.tunneled,
             error: req.error.clone(),
             server_ip: req.server_ip.clone(),
@@ -1584,10 +1785,13 @@ impl CaptureStore {
             request_size: req.request_size,
             response_size: req.response_size,
             total_size: req.total_size,
-            req_body_b64: req_b64,
-            resp_body_b64: resp_b64,
-            ws_messages,
+            req_body_b64: String::new(),
+            resp_body_b64: String::new(),
+            ws_messages: Vec::new(),
             ws_message_count: req.ws_message_count,
+            ws_revision: req.ws_revision,
+            ws_truncated_count: req.ws_truncated_count,
+            ws_dropped_count: req.ws_dropped_count,
             dissect_status: req.dissect_status.clone(),
             dissector_id: req.dissector_id.clone(),
             dissect_label: req.dissect_label.clone(),
@@ -1606,17 +1810,33 @@ impl CaptureStore {
         }
     }
 
-    fn restore_persisted_session(&self, ps: PersistedSession) -> CaptureRequest {
-        let req_raw = if !ps.req_body_b64.is_empty() {
-            B64.decode(&ps.req_body_b64).unwrap_or_default()
-        } else {
-            Vec::new()
+    fn restore_persisted_session(
+        &self,
+        ps: PersistedSession,
+        source: SessionSource,
+    ) -> Result<CaptureRequest, String> {
+        if source == SessionSource::Snapshot
+            && (ps.request_body_on_disk
+                || ps.response_body_on_disk
+                || !ps.request_file.is_empty()
+                || !ps.response_file.is_empty())
+        {
+            return Err("会话快照包含外部正文文件引用，请使用带有内嵌正文的导出文件".into());
+        }
+        if source == SessionSource::Snapshot
+            && ((ps.request_body_lazy && ps.req_body_b64.is_empty())
+                || (ps.response_body_lazy && ps.resp_body_b64.is_empty()))
+        {
+            return Err("会话快照只包含正文预览，缺少对应的内嵌数据".into());
+        }
+        let decode = |raw: &str| match B64.decode(raw) {
+            Ok(bytes) => Ok(bytes),
+            // Preserve the existing best-effort startup behavior for old DB rows.
+            Err(_) if source == SessionSource::Database => Ok(Vec::new()),
+            Err(_) => Err("会话快照中存在无效的 Base64 正文或消息"),
         };
-        let resp_raw = if !ps.resp_body_b64.is_empty() {
-            B64.decode(&ps.resp_body_b64).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let req_raw = decode(&ps.req_body_b64)?;
+        let resp_raw = decode(&ps.resp_body_b64)?;
         let req_file = if ps.request_body_on_disk && is_body_file(&ps.request_file, "-req.bin") {
             Some(ps.request_file)
         } else {
@@ -1629,16 +1849,18 @@ impl CaptureStore {
             None
         };
 
-        let ws_messages: Vec<WsFrame> = ps
+        if source == SessionSource::Snapshot && ps.ws_messages.len() > ws_frames::MAX_RETAINED {
+            return Err(format!(
+                "单会话保留的 WebSocket 消息超过 {} 条，原历史未更改",
+                ws_frames::MAX_RETAINED
+            ));
+        }
+        let ws_messages: VecDeque<WsFrame> = ps
             .ws_messages
             .into_iter()
             .map(|m| {
-                let raw = if !m.content_b64.is_empty() {
-                    B64.decode(&m.content_b64).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                WsFrame {
+                let raw = decode(&m.content_b64)?;
+                Ok(WsFrame {
                     index: m.index,
                     frame_type: m.frame_type,
                     from_client: m.from_client,
@@ -1646,17 +1868,14 @@ impl CaptureStore {
                     size: m.size,
                     text: m.text,
                     binary: m.binary,
-                    content_hex: if raw.len() <= DETAIL_INLINE_BODY_LIMIT {
-                        hex::encode(&raw)
-                    } else {
-                        String::new()
-                    },
+                    // Hex is a presentation format. Compute it only for detail
+                    // and page readers, not for every imported message.
+                    content_hex: String::new(),
                     truncated: m.truncated,
                     content_raw: raw,
-                }
+                })
             })
-            .collect();
-
+            .collect::<Result<_, &str>>()?;
         let mut req = CaptureRequest {
             id: ps.id,
             seq: ps.seq,
@@ -1682,6 +1901,10 @@ impl CaptureStore {
             request_body_truncated: ps.request_body_truncated,
             // Restored sessions have no live forwarding task after a restart.
             response_body_truncated: ps.response_body_truncated || ps.streaming,
+            request_body_decoded: ps.request_body_decoded,
+            response_body_decoded: ps.response_body_decoded,
+            request_body_decode_failed: ps.request_body_decode_failed,
+            response_body_decode_failed: ps.response_body_decode_failed,
             streaming: false,
             status_code: ps.status_code,
             status_class: if ps.status_class.is_empty() {
@@ -1697,6 +1920,7 @@ impl CaptureStore {
             },
             timestamp: ps.timestamp,
             duration: ps.duration,
+            timings: ps.timings,
             tunneled: ps.tunneled,
             error: ps.error,
             server_ip: ps.server_ip,
@@ -1705,8 +1929,11 @@ impl CaptureStore {
             request_size: ps.request_size,
             response_size: ps.response_size,
             total_size: ps.total_size,
-            ws_messages,
             ws_message_count: ps.ws_message_count,
+            ws_revision: ps.ws_revision,
+            ws_truncated_count: ps.ws_truncated_count,
+            ws_dropped_count: ps.ws_dropped_count,
+            ws_messages,
             dissect_status: ps.dissect_status,
             dissector_id: ps.dissector_id,
             dissect_label: ps.dissect_label,
@@ -1720,9 +1947,10 @@ impl CaptureStore {
             resp_body_file: resp_file,
             ..Default::default()
         };
+        ws_frames::prepare_full(&mut req)?;
         req.body_file_bytes = self.file_bytes(&req);
-        req.stored_bytes = req.estimate_stored_bytes();
-        req
+        req.stored_bytes = req.stored_bytes_with_ws(req.ws_retained_bytes);
+        Ok(req)
     }
 }
 
@@ -1734,6 +1962,7 @@ fn finish_truncated(retained: &mut CaptureRequest, completed: &CaptureRequest) {
         .request_size
         .saturating_add(completed.response_size);
     retained.duration = completed.duration;
+    retained.timings = completed.timings;
     retained.error.clone_from(&completed.error);
 }
 
@@ -1743,7 +1972,8 @@ fn init_db(path: &Path) -> Result<Connection, String> {
     }
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA foreign_keys = ON;
+         PRAGMA journal_mode = WAL;
          PRAGMA secure_delete = ON;
          PRAGMA synchronous = NORMAL;
          CREATE TABLE IF NOT EXISTS sessions (
@@ -1755,7 +1985,21 @@ fn init_db(path: &Path) -> Result<Connection, String> {
              detail_json BLOB NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_sessions_seq ON sessions(seq);
-         CREATE INDEX IF NOT EXISTS idx_sessions_host_seq ON sessions(host, seq);",
+         CREATE INDEX IF NOT EXISTS idx_sessions_host_seq ON sessions(host, seq);
+         CREATE TABLE IF NOT EXISTS ws_frames (
+             session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+             frame_index INTEGER NOT NULL,
+             frame_type INTEGER NOT NULL,
+             from_client INTEGER NOT NULL,
+             seconds INTEGER NOT NULL,
+             nanos INTEGER NOT NULL,
+             size INTEGER NOT NULL,
+             text TEXT,
+             binary INTEGER NOT NULL,
+             truncated INTEGER NOT NULL,
+             raw BLOB NOT NULL,
+             PRIMARY KEY (session_id, frame_index)
+         ) WITHOUT ROWID;",
     )
     .map_err(|e| e.to_string())?;
     Ok(conn)
@@ -1786,7 +2030,12 @@ fn redact_for_no_body(req: &mut CaptureRequest) {
     req.response_body = String::new();
     req.request_body_lazy = false;
     req.response_body_lazy = false;
-    req.ws_messages = Vec::new();
+    req.request_body_decoded = false;
+    req.response_body_decoded = false;
+    req.request_body_decode_failed = false;
+    req.response_body_decode_failed = false;
+    req.ws_messages.clear();
+    req.ws_retained_bytes = 0;
     req.dissect_summary = String::new();
     req.dissect_frames = Vec::new();
     req.stored_bytes = req.estimate_stored_bytes();
@@ -1829,7 +2078,7 @@ mod tests {
         }
     }
 
-    fn persisted(store: &CaptureStore, id: &str) -> PersistedSession {
+    pub(super) fn persisted(store: &CaptureStore, id: &str) -> PersistedSession {
         let db = store.db.lock().unwrap();
         let bytes: Vec<u8> = db
             .as_ref()
@@ -1841,6 +2090,228 @@ mod tests {
             )
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    // Version 3 before phase timings and body-decoding flags were added.
+    pub(super) fn legacy_snapshot() -> serde_json::Value {
+        serde_json::json!({
+            "exportSchema": "mercury-sniff-sessions",
+            "version": 3,
+            "seqCounter": 41,
+            "sessions": [{
+                "id": "same", "seq": 8, "timestamp": "2026-04-05T10:00:00Z",
+                "method": "POST", "url": "https://sample.invalid/", "host": "sample.invalid",
+                "path": "/", "scheme": "https", "protocol": "HTTP", "httpVersion": "HTTP1",
+                "statusCode": 200, "duration": 23, "requestSize": 1, "responseSize": 3,
+                "totalSize": 4, "reqBodyB64": "YQ==", "respBodyB64": "YWJj",
+                "headers": {"Authorization": "fixture"}
+            }, {
+                "id": "last", "seq": 28, "timestamp": "2026-04-05T10:00:01Z",
+                "method": "GET", "url": "wss://sample.invalid/", "host": "sample.invalid",
+                "path": "/", "scheme": "wss", "protocol": "WebSocket", "httpVersion": "HTTP1",
+                "statusCode": 101, "duration": 32, "requestSize": 0, "responseSize": 3,
+                "totalSize": 3, "wsMessageCount": 1,
+                "wsMessages": [{
+                    "index": 1, "type": 1, "fromClient": false,
+                    "timestamp": "2026-04-05T10:00:02Z", "size": 3,
+                    "text": "abc", "contentB64": "YWJj"
+                }]
+            }]
+        })
+    }
+
+    #[test]
+    fn snapshot_failed_second_insert_keeps_old_db_files_and_live_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(dir.path().into());
+        let store = CaptureStore::open(ctx.clone());
+        let large = BODY_PREVIEW_LIMIT + 1;
+        store.upsert(request("same", large)).unwrap();
+        let old = store
+            .body_dir()
+            .join(persisted(&store, "same").response_file);
+        let path = dir.path().join("sessions.json");
+        let mut snapshot = legacy_snapshot();
+        snapshot["sessions"][0]["respBodyB64"] = B64.encode(vec![b'y'; large]).into();
+        snapshot["sessions"][0]["responseSize"] = large.into();
+        snapshot["sessions"][0]["totalSize"] = (large + 1).into();
+        snapshot["sessions"][0]["responseBodyLazy"] = true.into();
+        fs::write(&path, snapshot.to_string()).unwrap();
+        // First row fits and spills, second exceeds the reduced test budget.
+        let err = store
+            .replace_snapshot(
+                serde_json::from_value(snapshot).unwrap(),
+                (large + 1) as i64,
+            )
+            .unwrap_err();
+        assert!(err.contains("存储配额"));
+        assert_eq!(fs::read_dir(store.body_dir()).unwrap().count(), 1);
+        assert!(old.is_file());
+        store.db.lock().unwrap().as_ref().unwrap().execute_batch(
+            "CREATE TRIGGER block_last BEFORE INSERT ON sessions WHEN NEW.id = 'last' BEGIN SELECT RAISE(ABORT, 'test'); END;"
+        ).unwrap();
+        assert!(
+            store
+                .read_snapshot_from_file(&path)
+                .unwrap_err()
+                .contains("test")
+        );
+        assert_eq!(store.session_count(), 1);
+        assert_eq!(store.store_bytes(), large as i64);
+        assert_eq!(store.seq_counter.load(Ordering::Relaxed), 1);
+        assert_eq!(store.read_body_bytes("same", true, 0, 1).unwrap().0, b"x");
+        assert!(old.is_file());
+        assert_eq!(fs::read_dir(store.body_dir()).unwrap().count(), 1);
+        drop(store);
+        let store = CaptureStore::open(ctx);
+        assert_eq!(store.read_body_bytes("same", true, 0, 1).unwrap().0, b"x");
+        store
+            .db
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute_batch("DROP TRIGGER block_last")
+            .unwrap();
+        assert_eq!(store.read_snapshot_from_file(&path).unwrap(), (2, false));
+        assert_eq!(store.read_body_bytes("same", true, 0, 1).unwrap().0, b"y");
+        assert!(!old.exists());
+        assert_eq!(fs::read_dir(store.body_dir()).unwrap().count(), 1);
+        assert_eq!(store.next_seq(), 42);
+        assert_eq!(store.get_page(0, 1, "").items[0].id, "last");
+    }
+
+    #[test]
+    fn snapshot_file_errors_leave_both_source_and_destination_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let large = BODY_PREVIEW_LIMIT + 1;
+        store.upsert(request("keep", large)).unwrap();
+        let path = dir.path().join("sessions.json");
+        store.write_snapshot_to_file(&path, None).unwrap();
+        let before = fs::read(&path).unwrap();
+        // Make body files inaccessible for both reading and staging.
+        let old_dir = dir.path().join("unavailable");
+        fs::rename(store.body_dir(), &old_dir).unwrap();
+        assert!(store.write_snapshot_to_file(&path, None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(
+            store
+                .read_snapshot_from_file(&path)
+                .unwrap_err()
+                .contains("创建正文文件失败")
+        );
+        fs::rename(old_dir, store.body_dir()).unwrap();
+        assert_eq!(
+            store.read_body_bytes("keep", true, 0, 1).unwrap().1,
+            large as u64
+        );
+        assert_eq!(persisted(&store, "keep").response_size, large);
+    }
+
+    #[test]
+    fn snapshot_rejects_partial_replacement_on_bad_data_or_retention_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        store.upsert(request("keep", 512)).unwrap();
+        let path = dir.path().join("sessions.json");
+        let check = |snapshot: serde_json::Value| {
+            fs::write(&path, snapshot.to_string()).unwrap();
+            assert!(store.read_snapshot_from_file(&path).is_err());
+            assert_eq!(store.session_count(), 1);
+            assert_eq!(store.store_bytes(), 512);
+            assert_eq!(persisted(&store, "keep").response_size, 512);
+        };
+        for (pointer, invalid) in [
+            ("/sessions/0/reqBodyB64", "!!!".into()),
+            ("/sessions/0/respBodyB64", "!!!".into()),
+            ("/sessions/1/wsMessages/0/contentB64", "!!!".into()),
+            ("/sessions/1/id", "same".into()),
+            ("/sessions/1/seq", 8.into()),
+        ] {
+            let mut snapshot = legacy_snapshot();
+            *snapshot.pointer_mut(pointer).unwrap() = invalid;
+            check(snapshot);
+        }
+        let mut snapshot = legacy_snapshot();
+        snapshot["sessions"][0]["requestBodyOnDisk"] = true.into();
+        snapshot["sessions"][0]["requestFile"] = "missing-req.bin".into();
+        check(snapshot);
+        let mut snapshot = legacy_snapshot();
+        snapshot["sessions"][0]["responseBodyLazy"] = true.into();
+        snapshot["sessions"][0]["respBodyB64"] = "".into();
+        check(snapshot);
+        store.set_history_limit(1).unwrap();
+        check(legacy_snapshot());
+    }
+
+    #[test]
+    fn snapshot_import_old_schema_roundtrip_respects_body_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(dir.path().into());
+        let store = CaptureStore::open(ctx.clone());
+        let path = dir.path().join("sessions.json");
+        fs::write(&path, legacy_snapshot().to_string()).unwrap();
+        assert_eq!(store.read_snapshot_from_file(&path).unwrap(), (2, false));
+        let mut first = store.get_raw_session("same").unwrap();
+        assert_eq!(first.req_body_raw, b"a");
+        assert_eq!(first.resp_body_raw, b"abc");
+        assert!(first.timings.is_none());
+        assert!(!first.request_body_decoded && !first.response_body_decoded);
+        let timings = Some(crate::types::CaptureTimings {
+            wait: 10,
+            receive: 13,
+            ..Default::default()
+        });
+        first.timings = timings;
+        first.request_body_decoded = true;
+        first.response_body_decoded = true;
+        store.update_existing(first).unwrap();
+        assert_eq!(store.write_snapshot_to_file(&path, None).unwrap(), 2);
+        store.set_persist_bodies(false).unwrap();
+        assert_eq!(store.read_snapshot_from_file(&path).unwrap(), (2, false));
+        let first = store.get_raw_session("same").unwrap();
+        assert_eq!(first.timings, timings);
+        assert!(first.request_body_decoded && first.response_body_decoded);
+        let last = store.get_raw_session("last").unwrap();
+        assert_eq!(last.ws_messages[0].content_raw, b"abc");
+        assert!(persisted(&store, "last").ws_messages.is_empty());
+        assert_eq!(persisted(&store, "same").headers["Authorization"], "***");
+        drop(store);
+        let store = CaptureStore::open(ctx);
+        assert_eq!(store.session_count(), 2);
+        let first = store.get_raw_session("same").unwrap();
+        assert!(first.req_body_raw.is_empty());
+        assert_eq!(first.timings, timings);
+        assert!(!first.request_body_decoded && !first.response_body_decoded);
+        assert!(
+            store
+                .get_raw_session("last")
+                .unwrap()
+                .ws_messages
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn disabling_persistence_checks_decoded_file_size_instead_of_wire_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let len = 600 * 1024;
+        let mut req = request("compressed", len);
+        req.req_body_raw = vec![b'q'; len];
+        req.request_body_decoded = true;
+        req.response_body_decoded = true;
+        req.request_size = len + 40;
+        req.response_size = len + 40;
+        req.total_size = req.request_size + req.response_size;
+        store.upsert(req).unwrap();
+        assert_eq!(fs::read_dir(store.body_dir()).unwrap().count(), 2);
+        store.set_persist_bodies(false).unwrap();
+        let retained = store.get_raw_session("compressed").unwrap();
+        assert_eq!(retained.req_body_raw.len(), len);
+        assert_eq!(retained.resp_body_raw.len(), len);
+        assert!(!retained.request_body_truncated && !retained.response_body_truncated);
     }
 
     #[test]
@@ -2161,7 +2632,7 @@ mod tests {
         for id in ["deleted", "cleared", "pruned"] {
             let mut req = request(id, 0);
             req.streaming = true;
-            store.upsert(req).unwrap();
+            let seq = store.upsert(req).unwrap().seq;
             {
                 let _busy = store.writer.lock();
                 assert!(store.update_progress(id, 1, 1, false, None).is_none());
@@ -2186,6 +2657,11 @@ mod tests {
             }
             assert!(store.update_progress(id, 3, 0, false, None).is_none());
             assert!(store.update_existing(request(id, preview.len())).is_none());
+            assert!(
+                store
+                    .finish_stream(id, seq, |_| panic!("removed stream"))
+                    .is_none()
+            );
             assert!(store.get_summary(id).is_err());
             assert_eq!(fs::read_dir(store.body_dir()).unwrap().count(), 0);
         }
@@ -2220,6 +2696,89 @@ mod tests {
         let entry = store.get_raw_session("stream").unwrap();
         assert_eq!(entry.resp_body_raw, body);
         assert!(!entry.response_body_truncated);
+    }
+
+    #[test]
+    fn finish_stream_uses_the_upload_recovered_when_persistence_turns_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(dir.path().into());
+        let store = CaptureStore::open(ctx.clone());
+        let mut req = request("upload", 0);
+        req.streaming = true;
+        req.req_body_raw = vec![b'u'; BODY_PREVIEW_LIMIT + 1];
+        req.request_size = req.req_body_raw.len();
+        req.total_size = req.request_size;
+        let seq = store.upsert(req).unwrap().seq;
+        store
+            .update_progress("upload", 1, 3, false, Some(b"old"))
+            .unwrap();
+        let mut stale = store.get_raw_session("upload").unwrap();
+        assert!(stale.req_body_file.is_some());
+        store.set_persist_bodies(false).unwrap();
+        stale.streaming = false;
+        stale.resp_body_raw = b"done".to_vec();
+        stale.response_size = 4;
+        stale.total_size = stale.request_size + 4;
+        // A stale file reference must still be rejected by the old API.
+        assert!(store.update_existing(stale).is_none());
+        let summary = store
+            .finish_stream("upload", seq, |req| {
+                assert!(store.writer.try_lock().is_none());
+                assert!(req.memory_only_bodies && req.req_body_file.is_none());
+                assert_eq!(req.req_body_raw.len(), BODY_PREVIEW_LIMIT + 1);
+                assert!(req.resp_body_raw.is_empty() && req.response_body.is_empty());
+                req.resp_body_raw = b"done".to_vec();
+                req.response_body = "done".into();
+                req.response_size = 4;
+                req.total_size = req.request_size + 4;
+            })
+            .unwrap();
+        assert!(!summary.streaming);
+        assert_eq!(summary.seq, seq);
+        assert_eq!(summary.response_size, 4);
+        let live = store.get_raw_session("upload").unwrap();
+        assert_eq!(live.req_body_raw, vec![b'u'; BODY_PREVIEW_LIMIT + 1]);
+        assert_eq!(live.resp_body_raw, b"done");
+        assert_eq!(store.store_bytes(), (BODY_PREVIEW_LIMIT + 5) as i64);
+        let saved = persisted(&store, "upload");
+        assert!(!saved.streaming && !saved.request_body_on_disk);
+        assert!(saved.req_body_b64.is_empty() && saved.resp_body_b64.is_empty());
+        assert_eq!(fs::read_dir(store.body_dir()).unwrap().count(), 0);
+        drop(store);
+        let reopened = CaptureStore::open(ctx);
+        let row = reopened.get_raw_session("upload").unwrap();
+        assert!(!row.streaming && !row.response_body_truncated);
+        assert_eq!(row.response_size, 4);
+        assert!(row.req_body_raw.is_empty() && row.resp_body_raw.is_empty());
+    }
+
+    #[test]
+    fn finish_stream_rejects_reused_ids_and_duplicate_completions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let mut req = request("stream", 0);
+        req.streaming = true;
+        let old = store.upsert(req.clone()).unwrap();
+        assert!(store.delete("stream"));
+        let current = store.upsert(req).unwrap();
+        assert_ne!(old.seq, current.seq);
+        assert!(
+            store
+                .finish_stream("stream", old.seq, |_| panic!("reused id"))
+                .is_none()
+        );
+        assert!(store.get_summary("stream").unwrap().streaming);
+        let finished = store
+            .finish_stream("stream", current.seq, |req| req.duration = 7)
+            .unwrap();
+        assert!(!finished.streaming);
+        assert!(
+            store
+                .finish_stream("stream", current.seq, |_| panic!("finished"))
+                .is_none()
+        );
+        assert_eq!(store.get_summary("stream").unwrap().duration, 7);
+        assert_eq!(store.revision(), finished.revision);
     }
 
     #[test]
@@ -2262,6 +2821,13 @@ mod tests {
             }
             let mut final_req = request("stream", 4096);
             final_req.duration = 200;
+            let timings = Some(crate::types::CaptureTimings {
+                wait: 20,
+                receive: 180,
+                ..Default::default()
+            });
+            final_req.timings = timings;
+            final_req.response_body_decoded = true;
             let summary = store.update_existing(final_req).unwrap();
             assert!(!summary.streaming);
             assert_eq!(summary.response_size, 4096);
@@ -2279,6 +2845,8 @@ mod tests {
             assert_eq!(saved.dissect_summary, "later patch");
             assert_eq!(saved.dissect_frames[0].body, "decoded body");
             assert_eq!(saved.response_body_truncated, over_quota);
+            assert_eq!(saved.timings, timings);
+            assert_eq!(saved.response_body_decoded, !over_quota);
             assert_eq!(saved.response_size, 4096);
             assert_eq!(
                 saved.resp_body_raw,
@@ -2325,6 +2893,46 @@ mod tests {
         assert!(!row.request_body_on_disk && !row.response_body_on_disk);
         assert!(row.req_body_b64.is_empty() && row.resp_body_b64.is_empty());
         assert_eq!(fs::read_dir(store.body_dir()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn ws_message_size_and_stored_prefix_survive_a_snapshot_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let path = dir.path().join("messages.json");
+        store.upsert(request("ws", 0)).unwrap();
+        let wire_size = (4 << 20) + 11;
+        for from_client in [true, false] {
+            let frame = WsFrame {
+                index: usize::from(!from_client),
+                frame_type: 2,
+                from_client,
+                timestamp: Utc::now(),
+                size: wire_size,
+                text: String::new(),
+                binary: true,
+                content_hex: String::new(),
+                truncated: true,
+                content_raw: vec![b'a'; 200],
+            };
+            store.append_ws_frame("ws", frame).unwrap();
+        }
+        assert!(persisted(&store, "ws").ws_messages.is_empty());
+        store.write_snapshot_to_file(&path, None).unwrap();
+        store.read_snapshot_from_file(&path).unwrap();
+        let req = store.get_raw_session("ws").unwrap();
+        assert_eq!(req.ws_message_count, 2);
+        assert_eq!(
+            (req.request_size, req.response_size, req.total_size),
+            (wire_size, wire_size, 2 * wire_size)
+        );
+        assert_eq!(store.store_bytes(), 400);
+        assert_eq!(req.ws_messages.len(), 2);
+        for frame in req.ws_messages {
+            assert_eq!(frame.size, wire_size);
+            assert!(frame.truncated);
+            assert_eq!(frame.content_raw.len(), 200);
+        }
     }
 
     #[test]

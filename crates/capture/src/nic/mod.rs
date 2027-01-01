@@ -23,13 +23,16 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_NIC_PACKET_PAGE: usize = 500;
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_DISABLED: u8 = 0;
+const STREAM_LEGACY: u8 = 1;
+const STREAM_VERSIONED: u8 = 2;
 
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct TcpFlowKey {
@@ -59,14 +62,61 @@ pub struct NicManager {
     using_helper: AtomicBool,
     stop_flag: Arc<AtomicBool>,
     filter: RwLock<String>,
-    dropped_queue: AtomicU64,
+    dropped_at_packet_limit: AtomicU64,
     active_handle: Mutex<Option<Arc<PcapHandle>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     lifecycle: Mutex<()>,
     start_cancel: Mutex<CancellationToken>,
     index_writer: Mutex<Option<JoinHandle<()>>>,
-    packet_stream_enabled: AtomicBool,
+    packet_stream: AtomicU8,
     on_packet_stored: Mutex<Option<OnPacketHook>>,
+}
+
+// Each saved packet belongs to exactly one connection. Use the session's packet
+// count as the cursor, even when many packets coalesce into the same summary.
+struct PendingConnections<'a> {
+    manager: &'a NicManager,
+    rows: HashMap<String, NicConnSummary>,
+    from: usize,
+    last_emit: Instant,
+}
+
+impl<'a> PendingConnections<'a> {
+    fn new(manager: &'a NicManager) -> Self {
+        Self {
+            manager,
+            rows: HashMap::new(),
+            from: manager.index.read().packets.len(),
+            last_emit: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, summary: NicConnSummary) {
+        self.rows.insert(summary.key.clone(), summary);
+    }
+
+    fn flush(&mut self, now: Instant, force: bool) {
+        if self.rows.is_empty()
+            || (!force && now.duration_since(self.last_emit) < Duration::from_millis(80))
+        {
+            return;
+        }
+        let count = self.manager.index.read().packets.len();
+        let mode = self.manager.packet_stream.load(Ordering::Relaxed);
+        if force || mode != STREAM_DISABLED {
+            let rows: Vec<_> = self.rows.drain().map(|(_, row)| row).collect();
+            let payload = if mode == STREAM_VERSIONED {
+                json!({ "from": self.from, "count": count, "rows": rows })
+            } else {
+                json!(rows)
+            };
+            self.manager.ctx.emit("nic-conn-batch", payload);
+        } else {
+            self.rows.clear();
+        }
+        self.from = count;
+        self.last_emit = now;
+    }
 }
 
 // start/stop serialize and reap the previous worker before reusing these flags.
@@ -112,13 +162,13 @@ impl NicManager {
             using_helper: AtomicBool::new(false),
             stop_flag: Arc::new(AtomicBool::new(false)),
             filter: RwLock::new("tcp or udp".into()),
-            dropped_queue: AtomicU64::new(0),
+            dropped_at_packet_limit: AtomicU64::new(0),
             active_handle: Mutex::new(None),
             worker: Mutex::new(None),
             lifecycle: Mutex::new(()),
             start_cancel: Mutex::new(CancellationToken::new()),
             index_writer: Mutex::new(None),
-            packet_stream_enabled: AtomicBool::new(true),
+            packet_stream: AtomicU8::new(STREAM_LEGACY),
             on_packet_stored: Mutex::new(None),
         })
     }
@@ -156,8 +206,13 @@ impl NicManager {
         }
     }
 
-    pub fn set_packet_stream_enabled(&self, enabled: bool) {
-        self.packet_stream_enabled.store(enabled, Ordering::Relaxed);
+    pub fn set_packet_stream_enabled(&self, enabled: bool, versioned: bool) {
+        let mode = match (enabled, versioned) {
+            (false, _) => STREAM_DISABLED,
+            (true, false) => STREAM_LEGACY,
+            (true, true) => STREAM_VERSIONED,
+        };
+        self.packet_stream.store(mode, Ordering::Relaxed);
     }
 
     pub fn set_filter(&self, bpf: &str) -> Result<(), String> {
@@ -377,8 +432,7 @@ impl NicManager {
         stop: Arc<AtomicBool>,
     ) {
         let mut syn_next: HashMap<TcpFlowKey, u32> = HashMap::new();
-        let mut pending_conns: HashMap<String, NicConnSummary> = HashMap::new();
-        let mut last_emit = Instant::now();
+        let mut pending_conns = PendingConnections::new(self);
         let mut last_persist = Instant::now();
 
         while !stop.load(Ordering::Relaxed) {
@@ -398,7 +452,7 @@ impl NicManager {
                         }
                         track_tcp_stream_start(&mut parsed, &mut syn_next);
                         if let Some(summary) = self.store_packet(parsed.packet) {
-                            pending_conns.insert(summary.key.clone(), summary);
+                            pending_conns.push(summary);
                         }
                     }
                 }
@@ -412,25 +466,14 @@ impl NicManager {
             }
 
             let now = Instant::now();
-            if !pending_conns.is_empty()
-                && now.duration_since(last_emit) >= Duration::from_millis(80)
-            {
-                let batch: Vec<NicConnSummary> = pending_conns.drain().map(|(_, v)| v).collect();
-                if self.packet_stream_enabled.load(Ordering::Relaxed) {
-                    self.ctx.emit("nic-conn-batch", json!(batch));
-                }
-                last_emit = now;
-            }
+            pending_conns.flush(now, false);
             if now.duration_since(last_persist) >= Duration::from_secs(10) {
                 self.schedule_persist();
                 last_persist = now;
             }
         }
 
-        if !pending_conns.is_empty() {
-            let batch: Vec<NicConnSummary> = pending_conns.drain().map(|(_, v)| v).collect();
-            self.ctx.emit("nic-conn-batch", json!(batch));
-        }
+        pending_conns.flush(Instant::now(), true);
     }
 
     fn capture_loop(
@@ -440,8 +483,7 @@ impl NicManager {
         stop: Arc<AtomicBool>,
     ) {
         let mut syn_next: HashMap<TcpFlowKey, u32> = HashMap::new();
-        let mut pending_conns: HashMap<String, NicConnSummary> = HashMap::new();
-        let mut last_emit = Instant::now();
+        let mut pending_conns = PendingConnections::new(self);
         let mut last_persist = Instant::now();
 
         while !stop.load(Ordering::Relaxed) {
@@ -453,7 +495,7 @@ impl NicManager {
                     {
                         track_tcp_stream_start(&mut parsed, &mut syn_next);
                         if let Some(summary) = self.store_packet(parsed.packet) {
-                            pending_conns.insert(summary.key.clone(), summary);
+                            pending_conns.push(summary);
                         }
                     }
                 }
@@ -467,25 +509,14 @@ impl NicManager {
             }
 
             let now = Instant::now();
-            if !pending_conns.is_empty()
-                && now.duration_since(last_emit) >= Duration::from_millis(80)
-            {
-                let batch: Vec<NicConnSummary> = pending_conns.drain().map(|(_, v)| v).collect();
-                if self.packet_stream_enabled.load(Ordering::Relaxed) {
-                    self.ctx.emit("nic-conn-batch", json!(batch));
-                }
-                last_emit = now;
-            }
+            pending_conns.flush(now, false);
             if now.duration_since(last_persist) >= Duration::from_secs(10) {
                 self.schedule_persist();
                 last_persist = now;
             }
         }
 
-        if !pending_conns.is_empty() {
-            let batch: Vec<NicConnSummary> = pending_conns.drain().map(|(_, v)| v).collect();
-            self.ctx.emit("nic-conn-batch", json!(batch));
-        }
+        pending_conns.flush(Instant::now(), true);
     }
 
     fn raw_socket_loop(
@@ -496,8 +527,7 @@ impl NicManager {
         const DLT_RAW: u16 = 101;
         let mut buf = vec![0u8; 65536];
         let mut syn_next: HashMap<TcpFlowKey, u32> = HashMap::new();
-        let mut pending_conns: HashMap<String, NicConnSummary> = HashMap::new();
-        let mut last_emit = Instant::now();
+        let mut pending_conns = PendingConnections::new(self);
         let mut last_persist = Instant::now();
 
         while !stop.load(Ordering::Relaxed) {
@@ -511,7 +541,7 @@ impl NicManager {
                         }
                         track_tcp_stream_start(&mut parsed, &mut syn_next);
                         if let Some(summary) = self.store_packet(parsed.packet) {
-                            pending_conns.insert(summary.key.clone(), summary);
+                            pending_conns.push(summary);
                         }
                     }
                 }
@@ -525,33 +555,32 @@ impl NicManager {
             }
 
             let now = Instant::now();
-            if !pending_conns.is_empty()
-                && now.duration_since(last_emit) >= Duration::from_millis(80)
-            {
-                let batch: Vec<NicConnSummary> = pending_conns.drain().map(|(_, v)| v).collect();
-                if self.packet_stream_enabled.load(Ordering::Relaxed) {
-                    self.ctx.emit("nic-conn-batch", json!(batch));
-                }
-                last_emit = now;
-            }
+            pending_conns.flush(now, false);
             if now.duration_since(last_persist) >= Duration::from_secs(10) {
                 self.schedule_persist();
                 last_persist = now;
             }
         }
-        if !pending_conns.is_empty() {
-            let batch: Vec<NicConnSummary> = pending_conns.drain().map(|(_, v)| v).collect();
-            self.ctx.emit("nic-conn-batch", json!(batch));
+        pending_conns.flush(Instant::now(), true);
+    }
+
+    fn at_packet_limit(&self, count: usize) -> bool {
+        if count < MAX_NIC_PACKETS {
+            return false;
         }
+        // Once full, no more connection updates will trigger a frontend status poll.
+        if self.dropped_at_packet_limit.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.set_warn(format!(
+                "网卡会话包数已达上限（{MAX_NIC_PACKETS} 个），后续数据包未保存"
+            ));
+        }
+        true
     }
 
     pub fn store_packet(&self, mut pkt: PacketData) -> Option<NicConnSummary> {
-        {
-            let idx = self.index.read();
-            if idx.packets.len() >= MAX_NIC_PACKETS {
-                self.dropped_queue.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
+        let count = self.index.read().packets.len();
+        if self.at_packet_limit(count) {
+            return None;
         }
 
         match self.disk.append_frame(&pkt.frame) {
@@ -655,7 +684,12 @@ impl NicManager {
     }
 
     fn set_warn(&self, msg: String) {
-        self.index.write().last_warn = msg.clone();
+        let mut idx = self.index.write();
+        if idx.last_warn == msg {
+            return;
+        }
+        idx.last_warn.clone_from(&msg);
+        drop(idx);
         self.ctx.emit("nic-capture-warn", json!(msg));
     }
 
@@ -726,7 +760,8 @@ impl NicManager {
         PacketStatus {
             running: self.is_running(),
             count: idx.packets.len(),
-            dropped_queue: self.dropped_queue.load(Ordering::Relaxed),
+            // Retain the original IPC field name for existing clients.
+            dropped_queue: self.dropped_at_packet_limit.load(Ordering::Relaxed),
             session_bytes: stats.bytes,
             session_frames: stats.frames,
             session_max: stats.max_bytes,
@@ -904,7 +939,7 @@ impl NicManager {
             let mut idx = self.index.write();
             *idx = NicIndex::default();
         }
-        self.dropped_queue.store(0, Ordering::Relaxed);
+        self.dropped_at_packet_limit.store(0, Ordering::Relaxed);
         self.ctx.emit("nic-packets-cleared", json!(null));
         Ok("已清空网卡捕获数据".into())
     }
@@ -1148,6 +1183,83 @@ mod tests {
         .unwrap();
         packet.frame = vec![42; 1500];
         packet
+    }
+
+    #[test]
+    fn batch_cursor_counts_saved_packets_across_coalescing_and_pauses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let ctx = Context::new(dir.path().to_owned()).with_emitter(move |event, payload| {
+            if event == "nic-conn-batch" {
+                send.send(payload).unwrap();
+            }
+        });
+        let mgr = NicManager::new(ctx);
+        mgr.store_packet(packet(1)).unwrap();
+        let mut pending = PendingConnections::new(&mgr);
+        mgr.set_packet_stream_enabled(true, true);
+        for seq in 2..=4 {
+            pending.push(mgr.store_packet(packet(seq)).unwrap());
+        }
+        let mut now = pending.last_emit + Duration::from_millis(79);
+        pending.flush(now, false);
+        assert!(recv.try_recv().is_err());
+        now += Duration::from_millis(1);
+        pending.flush(now, false);
+        let batch = recv.try_recv().unwrap();
+        assert_eq!(batch["from"], 1);
+        assert_eq!(batch["count"], 4);
+        assert_eq!(batch["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(batch["rows"][0]["packetCount"], 4);
+
+        mgr.set_packet_stream_enabled(false, false);
+        pending.push(mgr.store_packet(packet(5)).unwrap());
+        now += Duration::from_millis(80);
+        pending.flush(now, false);
+        assert!(recv.try_recv().is_err());
+        mgr.set_packet_stream_enabled(true, true);
+        pending.push(mgr.store_packet(packet(6)).unwrap());
+        pending.flush(now, true);
+        let tail = recv.try_recv().unwrap();
+        assert_eq!(tail["from"], 5);
+        assert_eq!(tail["count"], mgr.status().count);
+        assert_eq!(tail["rows"][0]["packetCount"], 6);
+
+        mgr.set_packet_stream_enabled(true, false);
+        pending.push(mgr.store_packet(packet(7)).unwrap());
+        pending.flush(now, true);
+        let legacy = recv.try_recv().unwrap();
+        assert!(legacy.is_array());
+        assert_eq!(legacy[0]["packetCount"], 7);
+        pending.flush(now, true);
+        assert!(recv.try_recv().is_err());
+    }
+
+    #[test]
+    fn packet_limit_warns_once_and_counts_only_rejected_packets_until_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let ctx = Context::new(dir.path().to_owned()).with_emitter(move |event, payload| {
+            if event == "nic-capture-warn" {
+                send.send(payload).unwrap();
+            }
+        });
+        let mgr = NicManager::new(ctx);
+        assert!(!mgr.at_packet_limit(MAX_NIC_PACKETS - 1));
+        assert!(mgr.at_packet_limit(MAX_NIC_PACKETS));
+        assert!(mgr.at_packet_limit(MAX_NIC_PACKETS));
+        let status = mgr.status();
+        assert_eq!(status.dropped_queue, 2);
+        assert!(!status.write_stopped);
+        assert!(status.last_error.is_empty());
+        assert!(status.warn.contains("包数已达上限"));
+        assert_eq!(recv.try_recv().unwrap(), status.warn);
+        assert!(recv.try_recv().is_err());
+        mgr.clear_packets().unwrap();
+        assert_eq!(mgr.status().dropped_queue, 0);
+        assert!(mgr.status().warn.is_empty());
+        assert!(mgr.at_packet_limit(MAX_NIC_PACKETS));
+        assert!(recv.try_recv().is_ok());
     }
 
     #[test]

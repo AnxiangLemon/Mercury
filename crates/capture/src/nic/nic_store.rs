@@ -105,7 +105,7 @@ impl NicDiskStore {
             .as_mut()
             .ok_or_else(|| "会话文件未初始化".to_owned())?;
         if ff.write_stopped {
-            return Err("网卡会话已达 2 GiB 上限".into());
+            return Err(ff.last_error.clone());
         }
         let record_len = 4 + frame.len() as i64;
         if ff.bytes + record_len > ff.max_bytes {
@@ -339,4 +339,34 @@ fn init_nic_db(path: &Path) -> Result<Connection, String> {
     )
     .map_err(|e| e.to_string())?;
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_writes_preserve_the_original_io_error_or_quota_reason() {
+        for quota in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let disk = NicDiskStore::open(&Context::new(dir.path().to_owned()));
+            disk.ensure_session().unwrap();
+            {
+                let mut guard = disk.frame_file.lock();
+                let file = guard.as_mut().unwrap();
+                if quota {
+                    file.max_bytes = 1;
+                } else {
+                    file.writer = File::open(&file.path).unwrap(); // read-only
+                }
+            }
+            let first = disk.append_frame(&[42]).unwrap_err();
+            assert_eq!(first.contains("2 GiB"), quota);
+            assert_eq!(first.contains("写入帧数据失败"), !quota);
+            assert_eq!(disk.append_frame(&[43]).unwrap_err(), first);
+            assert!(disk.stats().write_stopped);
+            assert_eq!(disk.stats().last_error, first);
+            assert_eq!(disk.stats().frames, 0);
+        }
+    }
 }

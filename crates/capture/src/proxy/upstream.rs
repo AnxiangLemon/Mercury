@@ -1,18 +1,22 @@
 use super::{session, trust};
+use crate::settings::ActiveSettings;
+use crate::types::CaptureTimings;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
 use http::Request;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::Response;
-use hyper::body::{Body, Incoming};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::{HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -29,6 +33,65 @@ const MAX_IDLE_H1_PER_ORIGIN: usize = 8;
 const MAX_ORIGINS: usize = 256;
 
 type OutgoingBody = BoxBody<Bytes, std::io::Error>;
+
+/// BodyExt::map_frame drops the size hint, which makes hyper use chunked
+/// framing for previously fixed-length requests. Forward the original hint.
+struct TimedUpload {
+    body: OutgoingBody,
+    last_frame: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Body for TimedUpload {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(Some(Ok(_)))) {
+            *self.last_frame.lock() = Some(Instant::now());
+        }
+        frame
+    }
+}
+
+/// Monotonic observations on the successful attempt, local to this response.
+/// These extensions are never sent to the peer.
+#[derive(Clone, Copy)]
+pub(super) struct ExchangeTiming {
+    connecting: Option<Instant>,
+    ready: Instant,
+    sent: Instant,
+    headers: Instant,
+}
+
+impl ExchangeTiming {
+    pub(super) fn phases(self, start: Instant, duration: i64) -> CaptureTimings {
+        // Round offsets once, then subtract so the durations add up exactly.
+        let offset = |t: Instant| t.saturating_duration_since(start).as_millis() as i64;
+        let ready = offset(self.ready);
+        let headers = offset(self.headers);
+        let sent = offset(self.sent).clamp(ready, headers);
+        let blocked = self.connecting.map(offset).unwrap_or(ready);
+        CaptureTimings {
+            blocked,
+            connect: self.connecting.map(|_| ready - blocked),
+            send: sent - ready,
+            wait: headers - sent,
+            receive: duration - headers,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct TlsProfiles {
@@ -90,7 +153,7 @@ pub fn upstream_tls_connector(allow_h2: bool) -> TlsConnector {
     TlsProfiles::default().connector(allow_h2)
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 struct PoolKey {
     // A worker belongs to the session that spawned it. A second listener must
     // never borrow a connection the first listener can cancel during shutdown.
@@ -99,10 +162,28 @@ struct PoolKey {
     host: String,
     port: u16,
     proxy: Option<String>,
-    generation: u64,
 }
 
 impl PoolKey {
+    fn new(scheme: &str, host: &str, port: u16, proxy: Option<&Url>) -> Self {
+        Self {
+            session: session::current_id(),
+            scheme: scheme.to_ascii_lowercase(),
+            host: bare_host(host).to_ascii_lowercase(),
+            port,
+            // Keep the full URL, including the proxy identity, out of diagnostics.
+            proxy: proxy.map(Url::to_string),
+        }
+    }
+
+    fn uses_tls(&self) -> bool {
+        self.scheme == "https"
+            || self
+                .proxy
+                .as_deref()
+                .is_some_and(|url| url.starts_with("https://"))
+    }
+
     fn authority(&self) -> String {
         match (self.scheme.as_str(), self.port) {
             ("http", 80) | ("https", 443) if self.host.contains(':') => format!("[{}]", self.host),
@@ -214,22 +295,17 @@ impl Origin {
 
 struct PoolCache {
     tls: TlsProfiles,
-    generation: u64,
-    entries: HashMap<PoolKey, Origin>,
-    sweep: VecDeque<PoolKey>,
+    // Each route has its own generation. Arc identity survives unrelated
+    // settings changes and cannot be reused while an old worker holds it.
+    // None reserves a slot for an in-flight dial before its first check-in.
+    entries: HashMap<Arc<PoolKey>, Option<Origin>>,
+    sweep: VecDeque<Arc<PoolKey>>,
 }
 
 impl PoolCache {
-    fn get(&mut self, key: &PoolKey) -> Option<&mut Origin> {
-        let entry = self.entries.get_mut(key)?;
-        entry.prune(Instant::now());
-        Some(entry)
-    }
-
-    fn put(&mut self, key: &PoolKey) -> Option<&mut Origin> {
-        // Late completions from an earlier settings/lifecycle generation cannot repopulate the pool.
-        if key.generation != self.generation {
-            return None;
+    fn acquire(&mut self, key: PoolKey) -> Arc<PoolKey> {
+        if let Some((existing, _)) = self.entries.get_key_value(&key) {
+            return Arc::clone(existing);
         }
         let now = Instant::now();
         // Bound the work per insertion independently of the number of origins.
@@ -237,33 +313,58 @@ impl PoolCache {
             let Some(candidate) = self.sweep.pop_front() else {
                 break;
             };
-            if let Some(origin) = self.entries.get_mut(&candidate) {
-                origin.prune(now);
-                if &candidate != key
-                    && origin.h1.is_empty()
-                    && origin.h2.is_none()
-                    && origin.alpn.is_none()
-                    && origin.warn_after.is_none()
-                {
+            if let Some(slot) = self.entries.get_mut(&candidate) {
+                let empty = slot.as_mut().is_none_or(|origin| {
+                    origin.prune(now);
+                    origin.h1.is_empty()
+                        && origin.h2.is_none()
+                        && origin.alpn.is_none()
+                        && origin.warn_after.is_none()
+                });
+                // The map and sweep queue own one reference each. An in-flight
+                // response can still return a sender to an otherwise empty slot.
+                if empty && Arc::strong_count(&candidate) == 2 {
                     self.entries.remove(&candidate);
                 } else {
                     self.sweep.push_back(candidate);
                 }
             }
         }
-        if self.entries.contains_key(key) {
-            return self.get(key);
-        }
         if self.entries.len() >= MAX_ORIGINS
             && let Some(old) = self.sweep.pop_front()
         {
             self.entries.remove(&old);
         }
+        let key = Arc::new(key);
         self.sweep.push_back(key.clone());
-        Some(self.entries.entry(key.clone()).or_default())
+        self.entries.insert(key.clone(), None);
+        key
     }
 
-    fn return_h1(&mut self, key: &PoolKey, mut conn: PooledH1) {
+    fn slot(&mut self, key: &Arc<PoolKey>) -> Option<&mut Option<Origin>> {
+        // A route can change and change back before the original reply finishes.
+        // Matching URL/session properties alone must never admit that late reply.
+        match self.entries.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) if Arc::ptr_eq(entry.key(), key) => {
+                Some(entry.into_mut())
+            }
+            _ => None,
+        }
+    }
+
+    fn get(&mut self, key: &Arc<PoolKey>) -> Option<&mut Origin> {
+        let origin = self.slot(key)?.as_mut()?;
+        origin.prune(Instant::now());
+        Some(origin)
+    }
+
+    fn put(&mut self, key: &Arc<PoolKey>) -> Option<&mut Origin> {
+        let origin = self.slot(key)?.get_or_insert_default();
+        origin.prune(Instant::now());
+        Some(origin)
+    }
+
+    fn return_h1(&mut self, key: &Arc<PoolKey>, mut conn: PooledH1) {
         if conn.sender.is_ready()
             && let Some(origin) = self.put(key)
         {
@@ -275,8 +376,8 @@ impl PoolCache {
         }
     }
 
-    fn remove_h2(&mut self, key: &PoolKey, identity: &Arc<()>) {
-        if let Some(origin) = self.entries.get_mut(key)
+    fn remove_h2(&mut self, key: &Arc<PoolKey>, identity: &Arc<()>) {
+        if let Some(Some(origin)) = self.slot(key)
             && origin
                 .h2
                 .as_ref()
@@ -318,7 +419,6 @@ impl UpstreamPool {
         Self {
             cache: Arc::new(Mutex::new(PoolCache {
                 tls,
-                generation: 0,
                 entries: HashMap::new(),
                 sweep: VecDeque::new(),
             })),
@@ -340,9 +440,56 @@ impl UpstreamPool {
         if let Some(tls) = tls {
             cache.tls = tls;
         }
-        cache.generation = cache.generation.wrapping_add(1);
         cache.entries.clear();
         cache.sweep.clear();
+    }
+
+    /// Apply a successfully persisted settings change without interrupting
+    /// in-flight transfers or evicting senders whose route and trust are intact.
+    pub(super) fn reconfigure(
+        &self,
+        old: &ActiveSettings,
+        new: &ActiveSettings,
+        self_port: u16,
+        tls: Option<TlsProfiles>,
+    ) {
+        let routes_changed = old.upstream != new.upstream
+            || (new.upstream.is_some()
+                && old.settings.upstream.bypass != new.settings.upstream.bypass);
+        let a = &old.settings.ssl;
+        let b = &new.settings.ssl;
+        let decrypt_changed = a.mode != b.mode || a.exclude != b.exclude || a.include != b.include;
+        let trust_changed = tls.is_some();
+        if !routes_changed && !decrypt_changed && !trust_changed {
+            return;
+        }
+
+        let mut cache = self.cache.lock();
+        if let Some(tls) = tls {
+            cache.tls = tls;
+        }
+        let PoolCache { entries, sweep, .. } = &mut *cache;
+        entries.retain(|key, _| {
+            if trust_changed && key.uses_tls() {
+                return false;
+            }
+            if decrypt_changed
+                && key.scheme == "https"
+                && old.should_decrypt(&key.host) != new.should_decrypt(&key.host)
+            {
+                return false;
+            }
+            if routes_changed {
+                let next = new.upstream_for(&key.host, self_port);
+                // A paused request can still dial using a preceding snapshot.
+                // Never treat its cached route as current merely because the
+                // user happened to select that same proxy again.
+                return old.upstream_for(&key.host, self_port) == next
+                    && key.proxy.as_deref() == next.map(Url::as_str);
+            }
+            true
+        });
+        sweep.retain(|key| entries.contains_key(key));
     }
 
     pub(super) async fn dial_tcp(
@@ -355,15 +502,9 @@ impl UpstreamPool {
         dial_with_tls(host, port, upstream, &profiles).await
     }
 
-    fn key(&self, scheme: &str, host: &str, port: u16, proxy: Option<&Url>) -> PoolKey {
-        PoolKey {
-            session: session::current_id(),
-            scheme: scheme.to_ascii_lowercase(),
-            host: bare_host(host).to_ascii_lowercase(),
-            port,
-            proxy: proxy.map(Url::to_string),
-            generation: self.cache.lock().generation,
-        }
+    fn key(&self, scheme: &str, host: &str, port: u16, proxy: Option<&Url>) -> Arc<PoolKey> {
+        let key = PoolKey::new(scheme, host, port, proxy);
+        self.cache.lock().acquire(key)
     }
 
     /// Rate-limit only diagnostics. A failed probe never becomes a cached
@@ -418,7 +559,7 @@ impl UpstreamPool {
 
     async fn connect(
         &self,
-        key: &PoolKey,
+        key: &Arc<PoolKey>,
         proxy: Option<&Url>,
         offer_h2: bool,
         upgrade: bool,
@@ -481,7 +622,7 @@ impl UpstreamPool {
         }))
     }
 
-    fn recycle_h1(&self, key: PoolKey, mut item: PooledH1) {
+    fn recycle_h1(&self, key: Arc<PoolKey>, mut item: PooledH1) {
         if item.sender.is_ready() {
             self.cache.lock().return_h1(&key, item);
         } else if !item.sender.is_closed() {
@@ -516,7 +657,7 @@ impl UpstreamPool {
             .body(body)
             .map_err(|e| format!("构造上游请求失败: {e}"))?;
         self.send(
-            self.key(scheme, host, port, upstream_proxy),
+            PoolKey::new(scheme, host, port, upstream_proxy),
             upstream_proxy,
             allow_h2,
             with_upgrade,
@@ -543,7 +684,7 @@ impl UpstreamPool {
             .body(body)
             .map_err(|e| format!("构造上游请求失败: {e}"))?;
         self.send(
-            self.key(scheme, host, port, upstream_proxy),
+            PoolKey::new(scheme, host, port, upstream_proxy),
             upstream_proxy,
             allow_h2,
             with_upgrade,
@@ -566,27 +707,56 @@ impl UpstreamPool {
             return Err("不支持的上游协议".into());
         }
         let offer_h2 = key.scheme == "https" && allow_h2 && !upgrade;
-        let mut cached = if upgrade {
+        // Observe the last upload frame handed to hyper without reading ahead.
+        // Header-only requests are submitted at dispatch. A server can answer
+        // before the end of an upload, so clamp that boundary to the headers.
+        let last_upload = if req.body().is_end_stream() {
             None
         } else {
-            self.cache
-                .lock()
-                .get(&key)
-                .and_then(|origin| origin.checkout(offer_h2))
+            let stamp = Arc::new(Mutex::new(None));
+            req = req.map(|body| {
+                TimedUpload {
+                    body,
+                    last_frame: stamp.clone(),
+                }
+                .boxed()
+            });
+            Some(stamp)
+        };
+        let (key, mut cached) = if upgrade {
+            (Arc::new(key), None)
+        } else {
+            let mut cache = self.cache.lock();
+            let key = cache.acquire(key);
+            let cached = cache.get(&key).and_then(|origin| origin.checkout(offer_h2));
+            (key, cached)
         };
         loop {
             let reused = cached.is_some();
+            let connecting = (!reused).then(Instant::now);
             let mut conn = match cached.take() {
                 Some(conn) => conn,
                 None => self.connect(&key, proxy, offer_h2, upgrade).await?,
             };
             key.prepare(&mut req, matches!(conn, Connection::H2(_)))?;
+            let ready = Instant::now();
             let result = match &mut conn {
                 Connection::H1(h1) => h1.sender.try_send_request(req).await,
                 Connection::H2(h2) => h2.sender.try_send_request(req).await,
             };
             match result {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    let headers = Instant::now();
+                    let sent = last_upload
+                        .as_ref()
+                        .and_then(|s| *s.lock())
+                        .unwrap_or(ready);
+                    resp.extensions_mut().insert(ExchangeTiming {
+                        connecting,
+                        ready,
+                        sent,
+                        headers,
+                    });
                     let server_ip = match conn {
                         Connection::H1(h1) if !upgrade => {
                             let ip = h1.server_ip.clone();
@@ -1098,6 +1268,258 @@ mod tests {
     }
 
     #[test]
+    fn rule_changes_preserve_profiles_and_the_existing_alpn_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr =
+            crate::proxy::CaptureManager::isolated(mercury_core::Context::new(dir.path().into()));
+        let pool = &mgr.upstream_pool;
+        let profiles = pool.profiles();
+        let key = pool.key("https", "origin.test", 443, None);
+        pool.cache.lock().put(&key).unwrap().alpn = Some((true, Instant::now() + ALPN_CACHE_TTL));
+        assert!(pool.should_warn_probe("origin.test", 443, None));
+        let mut settings = mgr.settings();
+        settings.rules_enabled = !settings.rules_enabled;
+        mgr.save_settings(settings).unwrap();
+        assert!(Arc::ptr_eq(&profiles.h1, &pool.profiles().h1));
+        assert!(Arc::ptr_eq(&profiles.h2, &pool.profiles().h2));
+        assert!(pool.cache.lock().get(&key).unwrap().alpn.unwrap().0);
+        assert!(!pool.should_warn_probe("origin.test", 443, None));
+        assert!(pool.should_warn_probe("other.test", 443, None));
+        mgr.bypass_host("origin.test").unwrap();
+        assert!(pool.cache.lock().put(&key).is_none());
+        assert!(!pool.should_warn_probe("other.test", 443, None));
+        assert!(Arc::ptr_eq(&profiles.h1, &pool.profiles().h1));
+    }
+
+    #[test]
+    fn failed_settings_write_preserves_the_active_route_and_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr =
+            crate::proxy::CaptureManager::isolated(mercury_core::Context::new(dir.path().into()));
+        let pool = &mgr.upstream_pool;
+        let profiles = pool.profiles();
+        assert!(pool.should_warn_probe("origin.test", 443, None));
+        let mut settings = mgr.settings();
+        settings.upstream.enabled = true;
+        settings.upstream.url = "http://relay.test:3128".into();
+        let (_, root) = test_server();
+        settings.ssl.upstream_ca_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            B64.encode(root)
+        );
+        // Refuse replacement at the persistence step, after successful validation.
+        std::fs::create_dir(dir.path().join(crate::settings::SNIFF_SETTINGS_FILE)).unwrap();
+        assert!(mgr.save_settings(settings).is_err());
+        assert!(mgr.active_settings().upstream.is_none());
+        assert!(mgr.settings().ssl.upstream_ca_pem.is_empty());
+        assert!(Arc::ptr_eq(&profiles.h1, &pool.profiles().h1));
+        assert!(!pool.should_warn_probe("origin.test", 443, None));
+    }
+
+    #[test]
+    fn route_changes_keep_unaffected_origins_and_reject_late_returns_after_reverting() {
+        use crate::settings::compile_settings;
+        let mut config = crate::settings::SniffSettings::default();
+        config.upstream.enabled = true;
+        config.upstream.url = "http://profile-a@relay.test:3128".into();
+        config.upstream.bypass = vec!["*.direct.test".into()];
+        let initial = compile_settings(config.clone()).unwrap();
+        let pool = UpstreamPool::with_extra_roots(vec![]).unwrap();
+        let proxy = initial.upstream.as_ref();
+        let affected = pool.key("https", "change.test", 443, proxy);
+        let pending = pool.key("https", "pending.test", 443, proxy);
+        for (host, via) in [
+            ("change.test", proxy),
+            ("keep.test", proxy),
+            ("a.direct.test", None),
+        ] {
+            assert!(pool.should_warn_probe(host, 443, via));
+        }
+        let mut bypass = config.clone();
+        bypass.upstream.bypass.push("CHANGE.test".into());
+        let bypass = compile_settings(bypass).unwrap();
+        pool.reconfigure(&initial, &bypass, 8888, None);
+        assert!(pool.cache.lock().put(&affected).is_none());
+        assert!(pool.cache.lock().put(&pending).is_some());
+        assert!(!pool.should_warn_probe("keep.test", 443, proxy));
+        assert!(!pool.should_warn_probe("a.direct.test", 443, None));
+        let paused = pool.key("https", "change.test", 443, proxy);
+        assert!(pool.should_warn_probe("change.test", 443, None));
+        pool.reconfigure(&bypass, &initial, 8888, None);
+        assert!(pool.should_warn_probe("change.test", 443, proxy));
+        assert!(pool.cache.lock().put(&affected).is_none());
+        assert!(pool.cache.lock().put(&paused).is_none());
+        // A different account at the same endpoint is a different route.
+        let keep = pool.key("https", "keep.test", 443, proxy);
+        config.upstream.url = "http://profile-b@relay.test:3128".into();
+        let changed = compile_settings(config).unwrap();
+        pool.reconfigure(&initial, &changed, 8888, None);
+        assert!(pool.cache.lock().put(&keep).is_none());
+        assert!(!pool.should_warn_probe("a.direct.test", 443, None));
+        let cache = pool.cache.lock();
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.sweep.len(), 1);
+    }
+
+    #[test]
+    fn replacing_trust_invalidates_https_origins_and_https_proxies_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr =
+            crate::proxy::CaptureManager::isolated(mercury_core::Context::new(dir.path().into()));
+        let pool = &mgr.upstream_pool;
+        let relay = Url::parse("https://relay.test:8443").unwrap();
+        let direct = pool.key("http", "direct.test", 80, None);
+        let tls_relay = pool.key("http", "relayed.test", 80, Some(&relay));
+        let tls_origin = pool.key("https", "origin.test", 443, None);
+        let pending = pool.key("https", "pending.test", 443, None);
+        for key in [&direct, &tls_relay, &tls_origin] {
+            pool.cache.lock().put(key).unwrap().warn_after = Some(Instant::now() + ALPN_CACHE_TTL);
+        }
+        let mut settings = mgr.settings();
+        let (_, root) = test_server();
+        settings.ssl.upstream_ca_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            B64.encode(root)
+        );
+        mgr.save_settings(settings).unwrap();
+        assert!(pool.cache.lock().get(&direct).unwrap().warn_after.is_some());
+        assert!(pool.cache.lock().put(&tls_relay).is_none());
+        assert!(pool.cache.lock().put(&pending).is_none());
+        assert!(pool.should_warn_probe("origin.test", 443, None));
+        assert!(pool.cache.lock().put(&tls_origin).is_none());
+    }
+
+    #[tokio::test]
+    async fn revoking_trust_drains_the_active_reply_but_rejects_the_next_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr =
+            crate::proxy::CaptureManager::isolated(mercury_core::Context::new(dir.path().into()));
+        let pool = &mgr.upstream_pool;
+        let (acceptor, root) = test_server();
+        let mut settings = mgr.settings();
+        settings.ssl.upstream_ca_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            B64.encode(root)
+        );
+        mgr.save_settings(settings).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            assert!(read_headers(&mut tls).await.starts_with("GET / "));
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+                .await
+                .unwrap();
+            wait.await.unwrap();
+            tls.write_all(b"bc").await.unwrap();
+            // The old sender must be dropped, even if a new slot already exists.
+            assert!(tls.read_u8().await.is_err());
+            let (tcp, _) = listener.accept().await.unwrap();
+            assert!(acceptor.accept(tcp).await.is_err());
+        };
+        let client = async {
+            let send = || {
+                pool.send_request(
+                    "https",
+                    "127.0.0.1",
+                    port,
+                    None,
+                    false,
+                    false,
+                    Request::builder(),
+                    b"",
+                )
+            };
+            let (reply, _) = send().await.unwrap();
+            let mut settings = mgr.settings();
+            settings.ssl.upstream_ca_pem.clear();
+            mgr.save_settings(settings).unwrap();
+            let fresh = pool.key("https", "127.0.0.1", port, None);
+            resume.send(()).unwrap();
+            assert_eq!(reply.into_body().collect().await.unwrap().to_bytes(), "abc");
+            assert!(send().await.is_err());
+            assert!(pool.cache.lock().get(&fresh).is_none());
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn changing_the_proxy_during_a_bypassed_download_preserves_h1_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr =
+            crate::proxy::CaptureManager::isolated(mercury_core::Context::new(dir.path().into()));
+        let pool = &mgr.upstream_pool;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        let server = async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            drop(listener);
+            assert!(read_headers(&mut tcp).await.starts_with("GET /first "));
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+                .await
+                .unwrap();
+            wait.await.unwrap();
+            tcp.write_all(b"bc").await.unwrap();
+            assert!(read_headers(&mut tcp).await.starts_with("GET /second "));
+            tcp.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let client = async {
+            let send = |path: &'static str| {
+                pool.send_request(
+                    "http",
+                    "127.0.0.1",
+                    port,
+                    None,
+                    false,
+                    false,
+                    Request::builder().uri(path),
+                    b"",
+                )
+            };
+            let (first, _) = send("/first").await.unwrap();
+            let mut settings = mgr.settings();
+            settings.upstream.enabled = true;
+            settings.upstream.url = "http://relay.test:3128".into();
+            mgr.save_settings(settings).unwrap();
+            assert!(
+                mgr.active_settings()
+                    .upstream_for("127.0.0.1", mgr.port())
+                    .is_none()
+            );
+            resume.send(()).unwrap();
+            assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), "abc");
+            let key = pool.key("http", "127.0.0.1", port, None);
+            while pool.cache.lock().get(&key).is_none_or(|o| o.h1.is_empty()) {
+                tokio::task::yield_now().await;
+            }
+            let (second, _) = send("/second").await.unwrap();
+            assert_eq!(second.status(), 204);
+            assert!(
+                second
+                    .extensions()
+                    .get::<ExchangeTiming>()
+                    .unwrap()
+                    .connecting
+                    .is_none()
+            );
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
     fn failed_probe_limits_only_the_warning_and_resets_on_configuration_change() {
         let pool = UpstreamPool::with_extra_roots(Vec::new()).unwrap();
         let key = pool.key("https", "origin.test", 443, None);
@@ -1196,6 +1618,10 @@ mod tests {
             // A late completion for another connection must not evict the current sender.
             let key = pool.key("https", "127.0.0.1", port, None);
             pool.cache.lock().remove_h2(&key, &Arc::new(()));
+            let initial = ActiveSettings::default();
+            let mut bypass = initial.clone();
+            bypass.settings.ssl.exclude.push("unrelated.test".into());
+            pool.reconfigure(&initial, &bypass, 8888, None);
             for i in 0..2 {
                 let req = Request::builder().uri(format!("/check?n={i}"));
                 let (response, _) = if i == 0 {
@@ -1595,11 +2021,12 @@ mod tests {
     fn bounded_origins_expire_and_clear_rejects_stale_returns() {
         let pool = UpstreamPool::new();
         let mut key = pool.key("https", "origin.test", 443, None);
-        let mut cache = pool.cache.lock();
         for i in 0..MAX_ORIGINS * 2 {
-            key.host = format!("origin-{i}.test");
-            cache.put(&key).unwrap().alpn = Some((true, Instant::now() + ALPN_CACHE_TTL));
+            key = pool.key("https", &format!("origin-{i}.test"), 443, None);
+            pool.cache.lock().put(&key).unwrap().alpn =
+                Some((true, Instant::now() + ALPN_CACHE_TTL));
         }
+        let mut cache = pool.cache.lock();
         assert_eq!(cache.entries.len(), MAX_ORIGINS);
         assert_eq!(cache.sweep.len(), MAX_ORIGINS);
         cache.put(&key).unwrap().alpn = Some((true, Instant::now()));

@@ -153,6 +153,100 @@ async function close() {
   child = null
 }
 
+// Only the isolated app's own data directory is used. Do not start a system
+// proxy, redirect driver or live adapter to exercise Sniff in the WebView.
+async function checkSniffHistory() {
+  const timestamp = '2026-01-01T00:00:00Z'
+  const timings = {blocked:2,connect:3,send:4,wait:27,receive:15}
+  const wireSize = 4 * 1024 * 1024 + 11
+  const http = {
+    id:'offline-http',seq:1,timestamp,method:'POST',host:'body.example.invalid',path:'/preview',
+    url:'https://body.example.invalid/preview',scheme:'https',protocol:'HTTPS',httpVersion:'HTTP1',
+    statusCode:200,duration:51,timings,contentType:'text/plain',requestSize:1200,responseSize:3,totalSize:1203,
+    headers:{'Content-Encoding':'gzip'},requestBodyDecoded:true,requestBodyTruncated:true,
+    reqBodyB64:Buffer.alloc(525000, 120).toString('base64'),
+    responseHeaders:{'Content-Encoding':'gzip'},responseBodyDecodeFailed:true,respBodyB64:'YWJj',
+  }
+  const socket = {
+    id:'offline-ws',seq:2,timestamp,method:'GET',host:'socket.example.invalid',path:'/feed',
+    url:'wss://socket.example.invalid/feed',scheme:'wss',protocol:'WebSocket',httpVersion:'HTTP1',
+    statusCode:101,duration:13,requestSize:0,responseSize:wireSize+133,totalSize:wireSize+133,
+    wsMessageCount:134,wsDroppedCount:4,
+    wsMessages:[
+      {index:1,type:1,fromClient:false,timestamp,size:wireSize,text:'abc',contentB64:'YWJj',truncated:true},
+      ...Array.from({length:129},(_,i)=>({index:i+6,type:1,fromClient:false,timestamp,size:1,text:'x',contentB64:'eA=='})),
+    ],
+  }
+  const file = join(run,'history.json')
+  const save = sessions => writeFile(file,JSON.stringify({exportSchema:'mercury-sniff-sessions',version:3,seqCounter:2,sessions}))
+  const before = await invoke('GetCaptureStatus')
+  assert.equal(before.running,false)
+  await save([http,socket])
+  await invoke('ImportSniffSessionsPath',file)
+  const first = await invoke('GetCapturePage',0,20,'')
+  assert.ok(first.revision > before.revision)
+  const gap = await invoke('GetCaptureChanges',before.revision,1)
+  assert.ok(gap.reset)
+  assert.equal(gap.revision,first.revision)
+  const idle = await invoke('GetCaptureChanges',first.revision,1)
+  assert.deepEqual(idle.items,[])
+  assert.equal(idle.reset,false)
+  await save([{...http,id:'replacement'},{...socket,respBodyB64:'!'}])
+  await assert.rejects(invoke('ImportSniffSessionsPath',file))
+  assert.equal((await invoke('GetCaptureDetail',socket.id)).wsMessages[0].size,wireSize)
+  const metadata = await invoke('GetCaptureDetail',socket.id,false)
+  assert.equal(metadata.wsMessages?.length || 0,0)
+  const messages = await invoke('GetCaptureWsPage',socket.id,null,128)
+  assert.equal(messages.frames[0].size,wireSize)
+  assert.equal(messages.frames.length,128)
+  assert.equal(messages.hasMore,true)
+  assert.equal(messages.summary.wsRetainedCount,130)
+  assert.equal(messages.summary.wsTruncatedCount,1)
+  const next = await invoke('GetCaptureWsPage',socket.id,messages.frames.at(-1).index,128)
+  assert.equal(next.reset,false)
+  assert.equal(next.hasMore,false)
+  assert.deepEqual(next.frames.map(f=>f.index),[133,134])
+  assert.deepEqual((await invoke('GetCaptureWsPage',socket.id,134,128)).frames,[])
+  const subset = join(run,'selected-sessions.json')
+  await invoke('ExportSniffSessionsByIDs',[socket.id],subset)
+  const snapshot = JSON.parse(await readFile(subset,'utf8'))
+  assert.equal(snapshot.version,3)
+  assert.deepEqual(snapshot.sessions.map(s=>s.id),[socket.id])
+  assert.equal(snapshot.sessions[0].wsMessages.length,130)
+  assert.equal(snapshot.sessions[0].wsDroppedCount,4)
+  await assert.rejects(invoke('GetSniffRequestBody',http.id))
+  for (const redacted of [false,true]) {
+    const path = join(run,redacted ? 'summary.har' : 'history.har')
+    await invoke(redacted ? 'ExportRedactedSniffHARToPath' : 'ExportSniffHARToPath',path)
+    const data = await readFile(path,'utf8')
+    const rows = JSON.parse(data).log.entries
+    assert.equal(rows.length,2)
+    const entry = rows.find(row=>row.response.status===200)
+    assert.deepEqual(entry.timings,timings)
+    if (redacted) assert.ok(!data.includes(http.host) && !data.includes('/preview'))
+    else assert.ok(entry.request._truncated && entry.response.content._decodeFailed)
+  }
+  await nav('Sniff')
+  const view = page.locator('.sniff-proxy')
+  await view.locator('.url-cell-text').filter({hasText:http.host}).first().click()
+  const tab = name => view.getByRole('tab',{name,exact:true})
+  await tab('请求').click()
+  await tab('请求体').click()
+  await view.getByRole('button',{name:'加载已保留部分',exact:true}).click()
+  await view.getByRole('button',{name:'复制已保留部分',exact:true}).waitFor()
+  await tab('响应').click()
+  await tab('响应体').click()
+  await view.getByText('响应体解压失败，当前显示原始字节。',{exact:true}).waitFor()
+  await view.locator('.url-cell-text').filter({hasText:socket.host}).first().click()
+  await view.getByRole('tab',{name:/^消息/}).click()
+  await view.locator('.ws-msg-row.active .ws-id').filter({hasText:'#134'}).waitFor()
+  assert.equal(await view.locator('.ws-msg-row').count(),130)
+  await view.locator('.ws-msg-row').first().click()
+  await view.locator('.ws-msg-detail .body-incomplete-banner').waitFor()
+  assert.match(await view.locator('.ws-msg-counts').innerText(),/收发 134\s+保留 130\s+截断 1\s+未保存 4/)
+  console.log('Sniff rollback, revisions, HAR, body previews and WebSocket pages OK')
+}
+
 try {
   await start()
   await page.locator('.note-page').waitFor()
@@ -601,6 +695,7 @@ try {
   await clearEvents()
   assert.equal((await invoke('ListRequestHistory')).length,2)
   console.log('Filtered activity page shrinks and recovers when old events are removed OK')
+  await checkSniffHistory()
   await nav('Note')
   await page.keyboard.press('Control+k')
   await page.locator('.el-dialog:visible').first().waitFor()

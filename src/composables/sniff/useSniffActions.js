@@ -5,7 +5,7 @@ import { confirmDialog } from '@/utils/confirm';
 import { copyText } from '@/utils/cryptUtils';
 import { Events } from '@/desktop/runtime';
 import * as GoApp from '@/desktop/api';
-import { loadSniffSessionsFromBackend, clearSniffSessions, removeSniffSession, historyHasMore } from '@/composables/useSniffSessions';
+import { loadSniffSessionsFromBackend, clearSniffSessions, removeSniffSession, historyHasMore, patchLoadedSniffSession } from '@/composables/useSniffSessions';
 import { openSessionInRequest } from '@/composables/useRequestNavigation';
 import { bypassSslHost, openSniffSettings } from '@/composables/useSniffSettings';
 import { openProtoEditor } from '@/composables/useProtoEditor';
@@ -98,7 +98,7 @@ export function useSniffActions({
           dissectCmd: resp.cmd || '',
           dissectSummary: resp.summary || '',
         };
-        sessions.value = sessions.value.map((s) => (s.id === session.id ? { ...s, ...patch } : s));
+        patchLoadedSniffSession(session.id, patch);
         if (selectedId.value === session.id) {
           scheduleDissectDetailRefresh(session.id);
         }
@@ -116,7 +116,7 @@ export function useSniffActions({
 
   function applyHTTPDissectPatch(captureId, patch) {
     if (!captureId || !patch) return;
-    sessions.value = sessions.value.map((s) => (s.id === captureId ? { ...s, ...patch } : s));
+    patchLoadedSniffSession(captureId, patch);
     if (selectedId.value === captureId && selected.value) {
       const prevStatus = selected.value.dissectStatus || '';
       const hadFrames = Array.isArray(selected.value.dissectFrames) && selected.value.dissectFrames.length > 0;

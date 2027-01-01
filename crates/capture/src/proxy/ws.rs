@@ -1,4 +1,4 @@
-use crate::types::{DETAIL_INLINE_BODY_LIMIT, WsFrame, is_binary_body};
+use crate::types::{WsFrame, is_binary_body};
 use chrono::Utc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,9 +34,9 @@ where
                     if s_write.write_all(slice).await.is_err() {
                         break;
                     }
-                    parser.feed(slice, |frame_type, payload, truncated| {
+                    parser.feed(slice, |frame_type, payload, size| {
                         let idx = cnt1.fetch_add(1, Ordering::Relaxed) + 1;
-                        cb1(build_ws_frame(idx, frame_type, true, payload, truncated));
+                        cb1(build_ws_frame(idx, frame_type, true, payload, size));
                     });
                 }
             }
@@ -59,9 +59,9 @@ where
                     if c_write.write_all(slice).await.is_err() {
                         break;
                     }
-                    parser.feed(slice, |frame_type, payload, truncated| {
+                    parser.feed(slice, |frame_type, payload, size| {
                         let idx = cnt2.fetch_add(1, Ordering::Relaxed) + 1;
-                        cb2(build_ws_frame(idx, frame_type, false, payload, truncated));
+                        cb2(build_ws_frame(idx, frame_type, false, payload, size));
                     });
                 }
             }
@@ -76,17 +76,12 @@ fn build_ws_frame(
     frame_type: i32,
     from_client: bool,
     payload: Vec<u8>,
-    truncated: bool,
+    size: usize,
 ) -> WsFrame {
-    let size = payload.len();
+    let truncated = payload.len() < size;
     let binary = frame_type == 2 || is_binary_body(&payload);
     let text = if !binary {
         String::from_utf8_lossy(&payload).into_owned()
-    } else {
-        String::new()
-    };
-    let content_hex = if size <= DETAIL_INLINE_BODY_LIMIT {
-        hex::encode(&payload)
     } else {
         String::new()
     };
@@ -98,7 +93,8 @@ fn build_ws_frame(
         size,
         text,
         binary,
-        content_hex,
+        // The detail/page APIs derive hex from the retained bytes on demand.
+        content_hex: String::new(),
         truncated,
         content_raw: payload,
     }
@@ -111,7 +107,8 @@ struct WsStreamParser {
     current: Option<FrameState>,
     message: Vec<u8>,
     opcode: Option<u8>,
-    truncated: bool,
+    // Count all data fragments, without retaining the tail or control frames.
+    message_size: usize,
 }
 
 struct FrameState {
@@ -127,7 +124,7 @@ impl WsStreamParser {
         Self::default()
     }
 
-    fn feed(&mut self, mut input: &[u8], mut emit: impl FnMut(i32, Vec<u8>, bool)) {
+    fn feed(&mut self, mut input: &[u8], mut emit: impl FnMut(i32, Vec<u8>, usize)) {
         while !input.is_empty() {
             if self.current.is_none() {
                 // Only a header (at most 14 bytes) is reassembled. A data frame may
@@ -162,7 +159,7 @@ impl WsStreamParser {
                 if matches!(opcode, 1 | 2) {
                     self.opcode = Some(opcode);
                     self.message.clear();
-                    self.truncated = false;
+                    self.message_size = 0;
                 }
                 self.current = Some(FrameState {
                     remaining,
@@ -185,7 +182,7 @@ impl WsStreamParser {
                         .enumerate()
                         .map(|(i, b)| b ^ part.mask[(part.offset + i) & 3]),
                 );
-                self.truncated |= take < count;
+                self.message_size = self.message_size.saturating_add(count);
                 part.offset = (part.offset + (count & 3)) & 3;
             }
             input = &input[count..];
@@ -197,7 +194,7 @@ impl WsStreamParser {
                     emit(
                         i32::from(opcode),
                         std::mem::take(&mut self.message),
-                        self.truncated,
+                        self.message_size,
                     );
                 }
             }
@@ -209,11 +206,43 @@ impl WsStreamParser {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn relay_counts_fragmented_payload_even_after_preview_is_full() {
+        let (mut client, a) = tokio::io::duplex(8192);
+        let (b, mut server) = tokio::io::duplex(8192);
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let relay = tokio::spawn(relay_websocket(a, b, move |frame| {
+            tx.send(frame).unwrap();
+        }));
+        // A ping interleaved between fragments must not count toward the data message.
+        let mut wire = vec![0x02, 127];
+        wire.extend_from_slice(&(MAX_CAPTURED_WS_FRAME_BYTES as u64).to_be_bytes());
+        wire.resize(wire.len() + MAX_CAPTURED_WS_FRAME_BYTES, 42);
+        wire.extend([0x89, 1, 7, 0x80, 3, 1, 2, 3, 0x81, 1, b'x']);
+        let mut forwarded = vec![0; wire.len()];
+        let (send, read) = tokio::join!(server.write_all(&wire), client.read_exact(&mut forwarded));
+        send.unwrap();
+        read.unwrap();
+        assert_eq!(wire, forwarded);
+        server.shutdown().await.unwrap();
+        client.shutdown().await.unwrap();
+        relay.await.unwrap();
+        let big = received.recv().await.unwrap();
+        assert_eq!(big.size, MAX_CAPTURED_WS_FRAME_BYTES + 3);
+        assert_eq!(big.content_raw.len(), MAX_CAPTURED_WS_FRAME_BYTES);
+        assert!(big.truncated);
+        let next = received.recv().await.unwrap();
+        assert_eq!(next.size, 1);
+        assert!(!next.truncated);
+        assert_eq!(next.text, "x");
+        assert!(received.recv().await.is_none());
+    }
+
     #[test]
     fn large_frame_skips_tail_and_resumes_at_next_header() {
         let mut parser = WsStreamParser::new(false);
         let mut seen = Vec::new();
-        let mut record = |_, message: Vec<u8>, truncated| seen.push((message.len(), truncated));
+        let mut record = |_, message: Vec<u8>, size| seen.push((message.len(), size));
         let wire = MAX_CAPTURED_WS_FRAME_BYTES * 2;
         let mut hdr = vec![0x82, 127];
         hdr.extend_from_slice(&(wire as u64).to_be_bytes());
@@ -226,7 +255,7 @@ mod tests {
             assert!(parser.message.len() <= MAX_CAPTURED_WS_FRAME_BYTES);
         }
         parser.feed(&[0x81, 0], &mut record);
-        assert_eq!(seen, [(MAX_CAPTURED_WS_FRAME_BYTES, true), (0, false)]);
+        assert_eq!(seen, [(MAX_CAPTURED_WS_FRAME_BYTES, wire), (0, 0)]);
     }
 
     #[test]

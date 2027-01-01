@@ -206,6 +206,9 @@
                   <template v-else-if="clMismatchHint" #banner>
                     <div class="body-incomplete-banner" :title="clMismatchHint">{{ clMismatchHint }}</div>
                   </template>
+                  <template v-else-if="selected?.requestBodyDecodeFailed" #banner>
+                    <div class="body-incomplete-banner" role="status">请求体解压失败，当前显示原始字节。</div>
+                  </template>
                 </HttpBodyReader>
                 <template v-else>
                   <div class="side-sub-tabs-row">
@@ -230,6 +233,9 @@
                   <div v-else-if="clMismatchHint" class="body-incomplete-banner" :title="clMismatchHint">
                     {{ clMismatchHint }}
                   </div>
+                  <div v-else-if="selected?.requestBodyDecodeFailed" class="body-incomplete-banner" role="status">
+                    请求体解压失败，当前显示原始字节。
+                  </div>
                   <div v-if="selected?.requestBodyTruncated" class="body-incomplete-banner">
                     请求体未能完整捕获，仅显示已保留部分。
                   </div>
@@ -246,7 +252,7 @@
                       :loading="reqBodyLoading"
                       @click="loadFullBody('req')"
                     >
-                      加载完整正文
+                      {{ selected?.requestBodyTruncated ? '加载已保留部分' : '加载完整正文' }}
                     </el-button>
                   </div>
                   <div class="pane-scroll">
@@ -277,6 +283,9 @@
                   :note="resHexFlow?.note || ''" :truncated="!!selected?.responseBodyTruncated"
                   :preview="resBodyPreview" :body-size="selected?.responseSize || 0"
                   @load="loadFullBody('res')">
+                  <template v-if="selected?.responseBodyDecodeFailed" #banner>
+                    <div class="body-incomplete-banner" role="status">响应体解压失败，当前显示原始字节。</div>
+                  </template>
                   <template v-if="resSubTabs.length" #tabs>
                     <div class="side-sub-tabs" role="tablist" aria-label="响应详情">
                       <button
@@ -314,6 +323,9 @@
                   <div v-if="selected?.responseBodyTruncated" class="body-incomplete-banner">
                     响应体未能完整捕获，仅显示已保留部分。
                   </div>
+                  <div v-else-if="selected?.responseBodyDecodeFailed" class="body-incomplete-banner" role="status">
+                    响应体解压失败，当前显示原始字节。
+                  </div>
                   <div class="pane-scroll">
                     <pre v-if="resRawLoading" class="code-block">加载中…</pre>
                     <pre v-else class="code-block">{{ resPaneContent }}</pre>
@@ -326,7 +338,7 @@
                   <div class="ws-msg-list" @mouseover="stripWsTitleAttrs">
                     <div
                       v-for="(fr, idx) in wsMessages"
-                      :key="`${fr.index}-${idx}`"
+                      :key="wsFrameId(fr, Number(idx))"
                       class="ws-msg-row"
                       :class="{ active: selectedWsIndex === idx, out: fr.fromClient, in: !fr.fromClient }"
                       @click="selectWsFrame(idx)"
@@ -338,15 +350,28 @@
                       <span class="ws-preview">{{ wsFramePreview(fr) }}</span>
                     </div>
                     <div v-if="!wsMessages.length" class="hex-flow-note">
-                      {{ detailLoading ? '加载中…' : '暂无 WebSocket 消息' }}
+                      {{ detailLoading ? '加载中…' : selected.wsMessageCount ? '没有保留的消息正文' : '暂无 WebSocket 消息' }}
                     </div>
                   </div>
                   <div class="ws-msg-detail">
+                    <div class="ws-msg-meta ws-msg-counts">
+                      <span>收发 {{ selected.wsMessageCount || 0 }}</span>
+                      <span>保留 {{ selected.wsRetainedCount ?? wsMessages.length }}</span>
+                      <span>截断 {{ selected.wsTruncatedCount || 0 }}</span>
+                      <span>未保存 {{ selected.wsDroppedCount || 0 }}</span>
+                    </div>
+                    <div v-if="wsReadFailed" class="body-incomplete-banner" role="status">
+                      消息更新失败
+                      <el-button link type="primary" size="small" @click="retryWsDetail">重试</el-button>
+                    </div>
                     <div v-if="selectedWsFrame" class="ws-msg-meta">
                       #{{ wsFrameId(selectedWsFrame, selectedWsIndex) }}
                       · {{ selectedWsFrame.fromClient ? '发送' : '接收' }}
                       · {{ formatWsTime(selectedWsFrame.timestamp) }}
                       · {{ formatBytes(selectedWsFrame.size) }}
+                    </div>
+                    <div v-if="selectedWsFrame?.truncated" class="body-incomplete-banner" role="status">
+                      正文已截断，仅保留部分内容
                     </div>
                     <div v-if="wsViewMode === 'hex'" class="hex-flow">
                       <span v-if="selectedWsHexDisplay" class="hex-flow-text">{{ selectedWsHexDisplay }}</span>
@@ -380,7 +405,7 @@
 <script setup>
 import { ref, watch, computed, h, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue';
 import { Close, CopyDocument, Connection, Grid } from '@element-plus/icons-vue';
-import { historyHost, historyLoading, loadSniffSessionsFromBackend } from '@/composables/useSniffSessions';
+import { historyHost, historyLoading } from '@/composables/useSniffSessions';
 import { useCaptureProxy } from '@/composables/useCaptureProxy';
 import HistoryControls from '../HistoryControls.vue';
 import DetailRows from './DetailRows.vue';
@@ -438,6 +463,10 @@ const {
   transparentRunning,
   transparentMode,
   transparentBusy,
+  captureWarning,
+  canRetrySystemProxyRestore,
+  restoreBusy,
+  retrySystemProxyRestore,
   displayPort,
   displayHost,
   displayAddr,
@@ -540,6 +569,8 @@ const {
   sseBodyLoading,
   sseError,
   wsMessages,
+  wsReadFailed,
+  retryWsDetail,
   selectedWsIndex,
   selectedWsFrame,
   selectedWsText,
@@ -547,12 +578,12 @@ const {
   wsViewMode,
   selectWsFrame,
   initSniffView,
+  resumeSniffView,
   initSideDetailWidth,
   onGlobalKeydown,
   stopAutoRefresh,
   onResizeEnd,
   refreshProxyStatus,
-  startAutoRefresh,
 } = useCaptureProxy({
   active: computed(() => props.active),
   mainRef,
@@ -807,6 +838,10 @@ defineExpose({
   transparentRunning,
   transparentMode,
   transparentBusy,
+  captureWarning,
+  canRetrySystemProxyRestore,
+  restoreBusy,
+  retrySystemProxyRestore,
   displayPort,
   displayHost,
   displayAddr,
@@ -846,32 +881,29 @@ defineExpose({
   refreshProxyStatus,
 });
 
+// 初次挂载也会触发 onActivated，首次历史只加载一次。
+let pageGeneration = 0;
 onMounted(async () => {
+  const generation = pageGeneration;
   requestAnimationFrame(initSideDetailWidth);
   window.addEventListener('resize', initSideDetailWidth);
   window.addEventListener('keydown', onGlobalKeydown);
-  await initSniffView();
+  await initSniffView(() => generation === pageGeneration);
 });
 
-/** 页签被 keep-alive 停用后，异步初始化回落时不能再重启轮询。 */
-let pageSuspended = false;
-
 onActivated(async () => {
-  pageSuspended = false;
-  await refreshProxyStatus();
-  await loadSniffSessionsFromBackend();
-  if (isRunning.value && !pageSuspended) {
-    startAutoRefresh();
-  }
+  if (!pageGeneration) return;
+  const generation = ++pageGeneration;
+  await resumeSniffView(() => generation === pageGeneration);
 });
 
 onDeactivated(() => {
-  pageSuspended = true;
+  pageGeneration++;
   stopAutoRefresh();
 });
 
 onUnmounted(() => {
-  pageSuspended = true;
+  pageGeneration++;
   stopAutoRefresh();
   window.removeEventListener('resize', initSideDetailWidth);
   window.removeEventListener('keydown', onGlobalKeydown);

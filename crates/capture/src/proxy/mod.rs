@@ -2,10 +2,11 @@ mod body;
 mod prefix;
 pub(crate) mod session;
 mod trust;
-use body::{Prepared, Sample};
+use body::{CapturedBody, Prepared, Sample};
 use prefix::looks_like_http_method;
 pub mod upstream;
 pub mod ws;
+mod ws_writer;
 
 use crate::breakpoints::{BreakpointHub, PausedFlow};
 use crate::cert::{global_cert_manager, init_cert_storage_dir};
@@ -17,9 +18,7 @@ use crate::settings::{
     ActiveSettings, SniffSettings, compile_settings, load_settings, save_settings, strip_port,
 };
 use crate::storage::CaptureStore;
-use crate::storage::search::{
-    SearchQuery, SearchResult, maybe_decompress_for_search, search_captures,
-};
+use crate::storage::search::{SearchQuery, SearchResult, search_captures};
 use crate::sysproxy::SystemProxy;
 use crate::types::{
     CapturePage, CapturePartChunk, CaptureRequest, CaptureStatus, CaptureSummary,
@@ -89,7 +88,8 @@ pub struct CaptureManager {
     pub breakpoints: Arc<BreakpointHub>,
     pub upstream_pool: Arc<UpstreamPool>,
     sysproxy: Arc<SystemProxy>,
-    body_budget: Arc<tokio::sync::Semaphore>,
+    body_budget: body::Budget,
+    ws_budget: Arc<tokio::sync::Semaphore>,
     store_writer: Arc<tokio::sync::Mutex<()>>,
     settings: RwLock<Arc<ActiveSettings>>,
     settings_writer: Mutex<()>,
@@ -149,7 +149,8 @@ impl CaptureManager {
             breakpoints,
             upstream_pool,
             sysproxy: Arc::new(sysproxy),
-            body_budget: Arc::new(tokio::sync::Semaphore::new(256 << 20)),
+            body_budget: body::Budget::default(),
+            ws_budget: Arc::new(tokio::sync::Semaphore::new(ws_writer::QUEUE_BYTES)),
             store_writer: Arc::default(),
             settings: RwLock::new(Arc::new(active)),
             settings_writer: Mutex::new(()),
@@ -247,6 +248,13 @@ impl CaptureManager {
         if pending.len() >= 1024 && !pending.contains_key(&summary.id) {
             pending.pop_first();
         }
+        // A late callback must not displace a newer committed row in this batch.
+        if pending
+            .get(&summary.id)
+            .is_some_and(|old| old.revision > summary.revision)
+        {
+            return;
+        }
         pending.insert(summary.id.clone(), summary);
         drop(pending);
         let _ = self.batch_wake.try_send(());
@@ -310,10 +318,14 @@ impl CaptureManager {
             let _writer = self.settings_writer.lock();
             let compiled = compile_settings(change())?;
             let saved = compiled.settings.clone();
-            let profiles = TlsProfiles::for_capture(self.isolated, &saved.ssl.upstream_ca_pem)?;
+            let profiles = (self.active_settings().settings.ssl.upstream_ca_pem
+                != saved.ssl.upstream_ca_pem)
+                .then(|| TlsProfiles::for_capture(self.isolated, &saved.ssl.upstream_ca_pem))
+                .transpose()?;
             save_settings(&self.ctx, &saved)?;
             let mut settings = self.settings.write();
-            self.upstream_pool.reset(Some(profiles));
+            self.upstream_pool
+                .reconfigure(&settings, &compiled, self.port(), profiles);
             *settings = Arc::new(compiled);
             saved
         };
@@ -429,6 +441,8 @@ impl CaptureManager {
             }
         }
 
+        self.request_count.store(0, Ordering::Relaxed);
+        self.last_request.write().clear();
         let session = session::Session::default();
         *active = Some(session.clone());
         *self.runtime_handle.lock() = tokio::runtime::Handle::try_current().ok();
@@ -473,6 +487,40 @@ impl CaptureManager {
 
     pub fn stop(&self) -> Result<String, String> {
         self.begin_stop(None).0
+    }
+
+    // Desktop close/exit callbacks are synchronous. Let the application's
+    // worker runtime finish queued writes before it is torn down.
+    pub(crate) fn stop_for_shutdown(&self) {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        let (result, previous) = self.begin_stop(None);
+        if let Err(err) = result {
+            self.emit_warn(err);
+        }
+        let (Some(run), Some(runtime)) = (previous, self.runtime_handle()) else {
+            return;
+        };
+        // A synchronous caller cannot pump its own single-thread executor.
+        // Async owners of that executor use stop_and_wait().
+        if !matches!(runtime.runtime_flavor(), RuntimeFlavor::MultiThread) {
+            return;
+        }
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        runtime.spawn(async move {
+            let _ = done.send(run.drain().await);
+        });
+        let finish = || wait.recv_timeout(std::time::Duration::from_secs(6));
+        let drained = match Handle::try_current() {
+            Ok(h) if matches!(h.runtime_flavor(), RuntimeFlavor::MultiThread) => {
+                tokio::task::block_in_place(finish)
+            }
+            _ => finish(),
+        };
+        match drained {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => self.emit_warn(err),
+            Err(_) => self.emit_warn("关闭时未能确认抓包记录已写入"),
+        }
     }
 
     pub(crate) fn epoch(&self) -> u64 {
@@ -524,6 +572,17 @@ impl CaptureManager {
         self.stop_epoch_and_wait(None).await
     }
 
+    pub(crate) async fn wait_until_stopped(&self) -> Result<(), String> {
+        let previous = self.session.lock().clone();
+        if self.is_running() {
+            return Err("请先停止抓包再导入会话".into());
+        }
+        if let Some(run) = previous {
+            run.drain().await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn stop_epoch_and_wait(
         &self,
         expected: Option<u64>,
@@ -560,18 +619,38 @@ impl CaptureManager {
         self.sysproxy.set_proxy(proxy_host, self.port())
     }
 
+    pub(crate) fn retry_system_proxy_restore(&self) -> Result<(), String> {
+        let _active = self.session.lock();
+        if self.is_running() {
+            return Err("请先停止抓包再恢复系统代理".into());
+        }
+        self.sysproxy.retry_restore()
+    }
+
     pub fn status(&self) -> CaptureStatus {
-        let sys = self.sysproxy.read_current().unwrap_or_default();
+        let sys = self.sysproxy.status();
         let running = self.is_running();
         let host = self.host();
+        // A stop timeout only ends the caller's wait. Finalizers can still
+        // commit data, so a stopped listener need not imply a final snapshot.
+        let draining = !running
+            && self
+                .session
+                .lock()
+                .as_ref()
+                .is_some_and(session::Session::draining);
         CaptureStatus {
+            revision: self.store.revision(),
+            draining,
             running,
             port: self.port(),
             mitm_enabled: self.mitm_enabled(),
             request_count: self.request_count.load(Ordering::Relaxed),
             last_request: self.last_request.read().clone(),
-            system_proxy_enabled: running && self.sysproxy.is_set(),
+            system_proxy_enabled: running && sys.state == "active",
             system_proxy_server: sys.server,
+            system_proxy_state: sys.state.to_owned(),
+            system_proxy_message: sys.message,
             transparent_mode: running && self.started_transparent(),
             win_http_sync_limited: running && self.sysproxy.winhttp_sync_failed(),
             host: host.clone(),
@@ -584,23 +663,25 @@ impl CaptureManager {
     }
 
     pub fn diagnose_https_proxy(&self) -> String {
+        let sys = self.sysproxy.status();
         if !self.is_running() {
-            return "× 代理未运行".into();
+            return if sys.message.is_empty() {
+                "× 代理未运行".into()
+            } else {
+                format!("× 代理未运行 · ! {}", sys.message)
+            };
         }
         let mut results = Vec::new();
         let port = self.port();
         results.push(format!("OK 代理 :{port}"));
 
-        let sys = self.sysproxy.read_current().unwrap_or_default();
-        if self.started_transparent() {
-            results.push("OK 透明直连模式（不修改系统代理）".into());
-        } else if !sys.enabled {
-            results.push("× 系统代理未开".into());
-        } else {
-            results.push(format!("OK 系统代理 {}", sys.server));
-            if !sys.server.contains("127.0.0.1") && !sys.server.contains("localhost") {
-                results.push("! 代理非本机，可能被其它代理软件覆盖".into());
+        match sys.state {
+            "active" => results.push(format!("OK 系统代理 {}", sys.server)),
+            "inactive" if self.started_transparent() => {
+                results.push("OK 透明直连模式（不修改系统代理）".into());
             }
+            "inactive" => results.push("i 未接管系统代理".into()),
+            _ => results.push(format!("! {}", sys.message)),
         }
 
         if self.mitm_enabled() {
@@ -627,9 +708,9 @@ impl CaptureManager {
             results.push(format!("i 已自动透传 {pinned_cnt} 个 Pinning 域名"));
         }
 
-        if let Ok(out) = self.sysproxy.show_winhttp_proxy()
+        if sys.state == "active"
+            && let Ok(out) = self.sysproxy.show_winhttp_proxy()
             && out.contains("Direct access")
-            && sys.enabled
         {
             results.push("i WinHTTP 直连（命令行程序建议用透明抓包）".into());
         }
@@ -1275,6 +1356,7 @@ impl CaptureManager {
                 &body,
                 editing,
                 original_req_headers.contains_key(http::header::CONTENT_ENCODING),
+                false,
             );
             if upload_budget.is_none() {
                 self.emit_warn("并发正文暂存已满，仅转发请求并记录大小");
@@ -1309,12 +1391,14 @@ impl CaptureManager {
                 // a bounded prefix while draining it for connection reuse.
                 let mut size = req_body_bytes.len();
                 if let Some(mut incoming) = upload {
-                    let mut sample = Sample::new(upload_budget.is_some());
+                    let mut sample = Sample::new(upload_budget.as_ref());
                     while let Some(frame) = incoming.frame().await {
                         match frame {
                             Ok(frame) => {
-                                if let Some(data) = frame.data_ref() {
-                                    sample.push(data)
+                                if let Some(data) = frame.data_ref()
+                                    && sample.push(data)
+                                {
+                                    self.emit_warn("并发正文暂存额度不足，仅保留请求前缀");
                                 }
                             }
                             Err(err) => {
@@ -1325,12 +1409,15 @@ impl CaptureManager {
                     size = sample.total;
                     req_body_bytes = sample.bytes;
                 }
-                let truncated = size > req_body_bytes.len();
+                let mut request = CapturedBody::capture(req_body_bytes, &req_headers, size, false);
+                if body::account_capture(&mut upload_budget, &mut request) {
+                    self.emit_warn("并发正文暂存额度不足，仅保留请求前缀");
+                }
                 let mut resp_headers = BTreeMap::new();
                 resp_headers.insert("Content-Type".into(), short.content_type.clone());
                 resp_headers.insert("Content-Length".into(), short.body.len().to_string());
                 let parsed = Url::parse(&full_url).ok();
-                let mut cap = build_completed_capture(
+                let cap = build_completed_capture(
                     self.store.next_seq(),
                     &method_str,
                     &full_url,
@@ -1339,10 +1426,14 @@ impl CaptureManager {
                     false,
                     false,
                     req_headers,
-                    req_body_bytes,
+                    request,
                     short.status as i32,
                     resp_headers,
-                    short.body.clone(),
+                    CapturedBody {
+                        bytes: short.body.clone(),
+                        wire_size: short.body.len(),
+                        ..Default::default()
+                    },
                     timestamp,
                     started.elapsed().as_millis() as i64,
                     String::new(),
@@ -1350,7 +1441,6 @@ impl CaptureManager {
                     peer_addr.to_string(),
                     app_name,
                 );
-                cap.set_upload(size, truncated);
                 self.record_capture(cap).await;
                 let mut builder = Response::builder()
                     .status(StatusCode::from_u16(short.status).unwrap_or(StatusCode::BAD_GATEWAY));
@@ -1455,7 +1545,7 @@ impl CaptureManager {
         let allow_h2 = target_scheme == "https" && !is_ws_upgrade && http_version == "HTTP2";
         let mut upload_size = req_body_bytes.len();
         let upstream = if let Some(stream) = upload {
-            let sample = Arc::new(Mutex::new(Sample::new(upload_budget.is_some())));
+            let sample = Arc::new(Mutex::new(Sample::new(upload_budget.as_ref())));
             let result = self
                 .upstream_pool
                 .send_stream_request(
@@ -1466,12 +1556,17 @@ impl CaptureManager {
                     allow_h2,
                     is_ws_upgrade,
                     out_req_builder,
-                    Sample::wrap(stream, sample.clone(), upload_budget.clone()),
+                    Sample::wrap(stream, sample.clone()),
                 )
                 .await;
             let mut state = sample.lock();
             upload_size = state.total;
             req_body_bytes = state.finish();
+            let exhausted = state.budget_exhausted();
+            drop(state);
+            if exhausted {
+                self.emit_warn("并发正文暂存额度不足，仅保留请求前缀");
+            }
             result
         } else {
             self.upstream_pool
@@ -1492,10 +1587,19 @@ impl CaptureManager {
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
                 .is_some_and(|len| !request_changed && len > upload_size);
+        let capture_upload = |headers: &BTreeMap<String, String>| {
+            let mut request =
+                CapturedBody::capture(req_body_bytes, headers, upload_size, upload_truncated);
+            if body::account_capture(&mut upload_budget, &mut request) {
+                self.emit_warn("并发正文暂存额度不足，仅保留请求前缀");
+            }
+            request
+        };
         let (mut upstream_resp, server_ip) = match upstream {
             Ok(v) => v,
             Err(e) => {
-                let mut cap = build_completed_capture(
+                let request = capture_upload(&req_headers);
+                let cap = build_completed_capture(
                     self.store.next_seq(),
                     &method_str,
                     &full_url,
@@ -1504,10 +1608,10 @@ impl CaptureManager {
                     is_ws_upgrade,
                     false,
                     req_headers,
-                    req_body_bytes,
+                    request,
                     0,
                     BTreeMap::new(),
-                    Vec::new(),
+                    CapturedBody::default(),
                     timestamp,
                     started.elapsed().as_millis() as i64,
                     e.clone(),
@@ -1515,7 +1619,6 @@ impl CaptureManager {
                     peer_addr.to_string(),
                     app_name,
                 );
-                cap.set_upload(upload_size, upload_truncated);
                 self.record_capture(cap).await;
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
@@ -1524,6 +1627,9 @@ impl CaptureManager {
             }
         };
 
+        let timing = upstream_resp
+            .extensions_mut()
+            .remove::<upstream::ExchangeTiming>();
         let mut resp_status = upstream_resp.status().as_u16();
         let original_resp_headers = std::mem::take(upstream_resp.headers_mut());
         let mut resp_headers = header_map_to_btree(&original_resp_headers);
@@ -1532,6 +1638,7 @@ impl CaptureManager {
         // ── WebSocket 101 Switching Protocols ──
         if is_ws_upgrade && resp_status == 101 {
             let server_upgrade = hyper::upgrade::on(&mut upstream_resp);
+            let request = capture_upload(&req_headers);
             let session_id = Uuid::new_v4().to_string();
             let mut ws_cap = build_completed_capture(
                 self.store.next_seq(),
@@ -1542,10 +1649,10 @@ impl CaptureManager {
                 true,
                 false,
                 req_headers,
-                Vec::new(),
+                request,
                 101,
                 resp_headers.clone(),
-                Vec::new(),
+                CapturedBody::default(),
                 timestamp,
                 started.elapsed().as_millis() as i64,
                 String::new(),
@@ -1554,17 +1661,18 @@ impl CaptureManager {
                 app_name,
             );
             ws_cap.id = session_id.clone();
-            self.record_capture(ws_cap).await;
+            ws_cap.timings = timing.map(|t| t.phases(started, ws_cap.duration));
+            let ws_seq = ws_cap.seq;
+            let admitted = self.record_capture(ws_cap).await;
 
             let mgr = self.clone();
             if let Some(client_up) = client_upgrade {
                 session::spawn(async move {
                     if let (Ok(c_io), Ok(s_io)) = tokio::join!(client_up, server_upgrade) {
-                        let mgr_frame = mgr.clone();
-                        let sid = session_id.clone();
+                        let writer = admitted.then(|| ws_writer::start(mgr, session_id, ws_seq));
                         ws::relay_websocket(TokioIo::new(c_io), TokioIo::new(s_io), move |frame| {
-                            if let Some(summary) = mgr_frame.store.append_ws_frame(&sid, frame) {
-                                mgr_frame.enqueue_summary(summary);
+                            if let Some(writer) = &writer {
+                                writer.push(frame);
                             }
                         })
                         .await;
@@ -1595,16 +1703,20 @@ impl CaptureManager {
             .map_err(std::io::Error::other)
             .boxed();
         let editing = resp_bp || !edits.is_empty();
-        let download_budget = body::reserve(
+        let mut download_budget = body::reserve(
             &self.body_budget,
             &body,
             editing,
             original_resp_headers.contains_key(http::header::CONTENT_ENCODING),
+            is_sse,
         );
         if download_budget.is_none() {
             self.emit_warn("并发正文暂存已满，仅转发响应并记录大小");
         }
         let prepared = body::prepare(body, editing, is_sse || download_budget.is_none()).await;
+        // Keep time spent decoding previews or waiting for storage out of HAR.
+        let duration = started.elapsed().as_millis() as i64;
+        let request = capture_upload(&req_headers);
         let (mut wire, stream) = match prepared {
             Ok(Prepared::Complete(bytes)) => (bytes, None),
             Ok(Prepared::Stream(body)) => (Vec::new(), Some(body)),
@@ -1619,18 +1731,18 @@ impl CaptureManager {
                     false,
                     is_sse,
                     req_headers,
-                    req_body_bytes,
+                    request,
                     resp_status as i32,
                     resp_headers,
-                    Vec::new(),
+                    CapturedBody::default(),
                     timestamp,
-                    started.elapsed().as_millis() as i64,
+                    duration,
                     error.clone(),
                     server_ip,
                     peer_addr.to_string(),
                     app_name,
                 );
-                cap.set_upload(upload_size, upload_truncated);
+                cap.timings = timing.map(|t| t.phases(started, duration));
                 self.record_capture(cap).await;
                 return error_response(StatusCode::BAD_GATEWAY, error);
             }
@@ -1675,15 +1787,15 @@ impl CaptureManager {
             }
         }
         let headers = wire_headers(&original_resp_headers, &resp_headers, false);
-        let display_req = if upload_truncated {
-            req_body_bytes
-        } else {
-            maybe_decompress_for_search(&req_body_bytes, &req_headers).unwrap_or(req_body_bytes)
-        };
         let display_resp = if stream.is_some() {
-            Vec::new()
+            CapturedBody::default()
         } else {
-            maybe_decompress_for_search(&wire, &resp_headers).unwrap_or_else(|| wire.clone())
+            let mut captured =
+                CapturedBody::capture(wire.as_slice(), &resp_headers, wire.len(), false);
+            if body::account_capture(&mut download_budget, &mut captured) {
+                self.emit_warn("并发正文暂存额度不足，仅保留响应前缀");
+            }
+            captured
         };
         let mut cap = build_completed_capture(
             self.store.next_seq(),
@@ -1694,29 +1806,28 @@ impl CaptureManager {
             false,
             is_sse,
             req_headers,
-            display_req,
+            request,
             resp_status as i32,
             resp_headers,
             display_resp,
             timestamp,
-            started.elapsed().as_millis() as i64,
+            duration,
             String::new(),
             server_ip,
             peer_addr.to_string(),
             app_name,
         );
-        cap.set_upload(upload_size, upload_truncated);
         let mut response = if let Some(stream) = stream {
             cap.streaming = true;
             Response::new(self.stream_response(
                 stream,
                 cap,
                 started,
+                timing,
                 (upload_budget, download_budget),
             ))
         } else {
-            cap.response_size = wire.len();
-            cap.total_size = upload_size.saturating_add(wire.len());
+            cap.timings = timing.map(|t| t.phases(started, duration));
             self.record_capture(cap).await;
             Response::new(full_body(wire))
         };
@@ -1762,8 +1873,9 @@ impl CaptureManager {
     fn stream_response(
         self: &Arc<Self>,
         mut body: ProxyBody,
-        mut cap: CaptureRequest,
+        cap: CaptureRequest,
         started: Instant,
+        timing: Option<upstream::ExchangeTiming>,
         budgets: (Option<body::Reservation>, Option<body::Reservation>),
     ) -> ProxyBody {
         // A small bounded queue propagates downstream backpressure. Stop polling the
@@ -1773,21 +1885,31 @@ impl CaptureManager {
         session::spawn_finalizing(move |cancel| async move {
             // Register and finalize in the same tracked task. Cancellation while
             // waiting for SQLite must not leave a permanently live history row.
-            let admitted = mgr.record_capture(cap.clone()).await;
-            let mut sample = Sample::new(admitted && budgets.1.is_some());
+            let id = cap.id.clone();
+            let seq = cap.seq;
+            let is_sse = cap.protocol == "SSE";
+            let response_headers = cap.response_headers.clone();
+            let mut error = String::new();
+            // History owns the upload after admission. Do not retain a second
+            // decoded copy (or its lease) for the lifetime of a response.
+            let admitted = mgr.record_capture(cap).await;
+            let (upload, download) = budgets;
+            drop(upload);
+            let mut sample = Sample::new(download.as_ref().filter(|_| admitted));
+            drop(download);
             let mut dirty = false;
             let mut next_progress = tokio::time::Instant::now() + Duration::from_millis(250);
             loop {
                 let frame = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => {cap.error="捕获已停止".into();break;},
+                    _ = cancel.cancelled() => { error = "捕获已停止".into(); break; },
                     _ = tx.closed() => {
-                        if !body.is_end_stream() { cap.error = "客户端断开".into(); }
+                        if !body.is_end_stream() { error = "客户端断开".into(); }
                         break;
                     },
                     _ = tokio::time::sleep_until(next_progress), if dirty => {
-                        let prefix = (cap.protocol == "SSE").then_some(sample.bytes.as_slice());
-                        if let Some(summary) = mgr.store.update_progress(&cap.id, started.elapsed().as_millis() as i64,
+                        let prefix = is_sse.then_some(sample.bytes.as_slice());
+                        if let Some(summary) = mgr.store.update_progress(&id, started.elapsed().as_millis() as i64,
                             sample.total, sample.total > sample.bytes.len(), prefix) {
                             mgr.enqueue_summary(summary);
                             dirty = false;
@@ -1801,18 +1923,20 @@ impl CaptureManager {
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(e) => {
-                        cap.error = e.to_string();
+                        error = e.to_string();
                         tokio::select! { _ = tx.send(Err(e)) => {}, _=cancel.cancelled()=>{} }
                         break;
                     }
                 };
-                if let Some(chunk) = frame.data_ref() {
-                    sample.push(chunk);
+                if let Some(chunk) = frame.data_ref()
+                    && sample.push(chunk)
+                {
+                    mgr.emit_warn("并发正文暂存额度不足，仅保留响应前缀");
                 }
                 tokio::select! {
-                    _ = cancel.cancelled() => { cap.error="捕获已停止".into();break; },
+                    _ = cancel.cancelled() => { error = "捕获已停止".into(); break; },
                     sent = tx.send(Ok(frame)) => if sent.is_err() {
-                    cap.error = "客户端断开".into();
+                    error = "客户端断开".into();
                     break;
                     }
                 }
@@ -1821,6 +1945,8 @@ impl CaptureManager {
             if !admitted {
                 return;
             }
+            let duration = started.elapsed().as_millis() as i64;
+            let timings = timing.map(|t| t.phases(started, duration));
             // Keep tx alive until the final write so a completed response is visible
             // to export/search. Never reinsert a session deleted while in flight.
             drop(body);
@@ -1828,23 +1954,31 @@ impl CaptureManager {
             let writer = mgr.store_writer.clone().lock_owned().await;
             let result = session::blocking(move || {
                 let _writer = writer;
-                let _reserved = budgets;
-                cap.streaming = false;
-                cap.duration = started.elapsed().as_millis() as i64;
-                cap.response_size = sample.total;
-                cap.total_size = cap.request_size.saturating_add(sample.total);
-                cap.response_body_truncated =
-                    sample.total > sample.bytes.len() || !cap.error.is_empty();
-                let bytes = if cap.response_body_truncated {
-                    sample.bytes
-                } else {
-                    maybe_decompress_for_search(&sample.bytes, &cap.response_headers)
-                        .unwrap_or(sample.bytes)
-                };
-                cap.response_body_binary = is_binary_body(&bytes);
-                cap.response_body = encode_body_preview(&bytes);
-                cap.resp_body_raw = bytes;
-                store.update_existing(cap)
+                let response = CapturedBody::capture(
+                    sample.finish(),
+                    &response_headers,
+                    sample.total,
+                    !error.is_empty(),
+                );
+                let binary = is_binary_body(&response.bytes);
+                let preview = encode_body_preview(&response.bytes);
+                // The user may switch storage policy while decoding. Merge the
+                // response into the current row under the store's writer lock.
+                store.finish_stream(&id, seq, |cap| {
+                    cap.error = error;
+                    cap.duration = duration;
+                    cap.timings = timings;
+                    cap.streaming = false;
+                    cap.response_body_lazy = false;
+                    cap.response_size = response.wire_size;
+                    cap.total_size = cap.request_size.saturating_add(response.wire_size);
+                    cap.response_body_truncated = response.truncated;
+                    cap.response_body_decoded = response.decoded;
+                    cap.response_body_decode_failed = response.decode_failed;
+                    cap.response_body_binary = binary;
+                    cap.response_body = preview;
+                    cap.resp_body_raw = response.bytes;
+                })
             })
             .await;
             match result {
@@ -1858,8 +1992,6 @@ impl CaptureManager {
     }
 
     async fn record_capture(&self, cap: CaptureRequest) -> bool {
-        self.request_count.fetch_add(1, Ordering::Relaxed);
-        *self.last_request.write() = format!("{} {}", cap.method, cap.url);
         // SQLite serializes writes. Wait on the async side rather than filling
         // Tokio's blocking pool with workers waiting on the same store lock.
         let writer = self.store_writer.clone().lock_owned().await;
@@ -1871,6 +2003,8 @@ impl CaptureManager {
         .await
         {
             Ok(Some(summary)) => {
+                self.request_count.fetch_add(1, Ordering::Relaxed);
+                *self.last_request.write() = format!("{} {}", summary.method, summary.url);
                 self.enqueue_summary(summary);
                 true
             }
@@ -1883,14 +2017,6 @@ impl CaptureManager {
                 false
             }
         }
-    }
-}
-
-impl CaptureRequest {
-    fn set_upload(&mut self, size: usize, truncated: bool) {
-        self.request_size = size;
-        self.total_size = size.saturating_add(self.response_size);
-        self.request_body_truncated = truncated;
     }
 }
 
@@ -1911,10 +2037,10 @@ fn build_completed_capture(
     is_ws: bool,
     is_sse: bool,
     req_headers: BTreeMap<String, String>,
-    req_body_raw: Vec<u8>,
+    request: CapturedBody,
     status_code: i32,
     resp_headers: BTreeMap<String, String>,
-    resp_body_raw: Vec<u8>,
+    response: CapturedBody,
     timestamp: chrono::DateTime<Utc>,
     duration: i64,
     error: String,
@@ -1953,13 +2079,6 @@ fn build_completed_capture(
     };
 
     let ct = find_header(&resp_headers, "content-type").unwrap_or_default();
-    let req_size = req_body_raw.len();
-    let resp_size = resp_body_raw.len();
-    let req_bin = is_binary_body(&req_body_raw);
-    let resp_bin = is_binary_body(&resp_body_raw);
-    let req_preview = encode_body_preview(&req_body_raw);
-    let resp_preview = encode_body_preview(&resp_body_raw);
-
     CaptureRequest {
         id: Uuid::new_v4().to_string(),
         seq,
@@ -1972,10 +2091,16 @@ fn build_completed_capture(
         http_version: http_version.to_owned(),
         headers: req_headers,
         response_headers: resp_headers,
-        request_body: req_preview,
-        response_body: resp_preview,
-        request_body_binary: req_bin,
-        response_body_binary: resp_bin,
+        request_body: encode_body_preview(&request.bytes),
+        response_body: encode_body_preview(&response.bytes),
+        request_body_binary: is_binary_body(&request.bytes),
+        response_body_binary: is_binary_body(&response.bytes),
+        request_body_truncated: request.truncated,
+        response_body_truncated: response.truncated,
+        request_body_decoded: request.decoded,
+        response_body_decoded: response.decoded,
+        request_body_decode_failed: request.decode_failed,
+        response_body_decode_failed: response.decode_failed,
         status_code,
         status_class: status_class(status_code),
         content_type: ct.clone(),
@@ -1987,11 +2112,11 @@ fn build_completed_capture(
         server_ip,
         client_addr,
         app_name,
-        request_size: req_size,
-        response_size: resp_size,
-        total_size: req_size + resp_size,
-        req_body_raw,
-        resp_body_raw,
+        request_size: request.wire_size,
+        response_size: response.wire_size,
+        total_size: request.wire_size.saturating_add(response.wire_size),
+        req_body_raw: request.bytes,
+        resp_body_raw: response.bytes,
         ..Default::default()
     }
 }

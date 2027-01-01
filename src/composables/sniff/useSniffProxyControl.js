@@ -7,7 +7,8 @@ import { confirmDialog } from '@/utils/confirm';
 import { Events } from '@/desktop/runtime';
 import * as GoApp from '@/desktop/api';
 import { loadSniffConfig, saveSniffConfig, resolveEnableMITM, parseListenAddr, formatListenAddr } from '@/composables/useSniffConfig';
-import { loadSniffSessionsFromBackend } from '@/composables/useSniffSessions';
+import { captureRevision, loadSniffSessionsFromBackend } from '@/composables/useSniffSessions';
+import { useSniffSync } from './useSniffSync';
 import { formatBytes } from '@/utils/sniff';
 
 function formatTransparentError(err, fallback = '启动透明捕获失败') {
@@ -35,7 +36,8 @@ function formatTransparentError(err, fallback = '启动透明捕获失败') {
 }
 
 /** 代理控制：监听地址、证书与 SSL、启停、透明捕获、状态轮询与抓包事件。 */
-export function useSniffProxyControl({ applySessionBatch }) {
+export function useSniffProxyControl({ applySessionBatch, selectedId }) {
+  const sync = useSniffSync({ applySessionBatch, selectedId });
   const sniffCfg = loadSniffConfig();
   const listenHost = ref(sniffCfg.host || '127.0.0.1');
   const proxyPort = ref(sniffCfg.port);
@@ -45,8 +47,8 @@ export function useSniffProxyControl({ applySessionBatch }) {
   const mitmUserOff = ref(sniffCfg.enableMITM === false);
   const enableMITM = ref(false);
   const isRunning = ref(false);
-  const transparentRunning = ref(false);
   const transparentBusy = ref(false);
+  const restoreBusy = ref(false);
   /** HTTP 列表自动投递解析器（宿主按 match 过滤） */
   const httpAutoDissect = ref(!!sniffCfg.httpAutoDissect);
 
@@ -55,12 +57,16 @@ export function useSniffProxyControl({ applySessionBatch }) {
 
   const proxyStatus = ref({
     running: false,
+    draining: false,
     host: '127.0.0.1',
     port: 8888,
     mitmEnabled: false,
     requestCount: 0,
+    revision: null,
     systemProxyEnabled: false,
     systemProxyServer: '',
+    systemProxyState: '',
+    systemProxyMessage: '',
     transparentMode: false,
     winHttpSyncLimited: false,
     listenAddr: '127.0.0.1',
@@ -86,12 +92,35 @@ export function useSniffProxyControl({ applySessionBatch }) {
     thumbprint: '',
   });
   const globalRedirectStatus = ref({
-    shimRunning: false,
+    shimRunning: null,
     shimAddr: '0.0.0.0:8889',
-    windivertReady: false,
+    windivertReady: null,
     proxyRunning: false,
     proxyPort: 8888,
     helperConnected: false,
+  });
+  // 只要透明入口或其独占代理仍在监听，就需要保留停止按钮。
+  const transparentRunning = computed(() => globalRedirectStatus.value.shimRunning || transparentMode.value);
+  const canRetrySystemProxyRestore = computed(
+    () => !isRunning.value && proxyStatus.value.systemProxyState === 'recoveryPending',
+  );
+  const captureWarning = computed(() => {
+    const { systemProxyState, systemProxyEnabled, systemProxyMessage } = proxyStatus.value;
+    const { shimRunning, windivertReady } = globalRedirectStatus.value;
+    const warnings = [];
+    if (proxyStatus.value.draining) warnings.push('监听已停止，正在保存剩余抓包记录');
+    if (['changed', 'unknown', 'recoveryPending'].includes(systemProxyState)) {
+      warnings.push(systemProxyMessage || '无法确认系统代理状态，请查看诊断');
+    } else if (
+      systemProxyState === 'inactive' && systemProxyEnabled === false && isRunning.value &&
+      !transparentMode.value && !transparentBusy.value && shimRunning === false && windivertReady === false
+    ) {
+      warnings.push('本地代理仍在监听，但未接管系统代理。请停止代理后重新启动');
+    }
+    if (transparentRunning.value && (!shimRunning || !windivertReady || !isRunning.value)) {
+      warnings.push('透明捕获异常，仍有监听未释放。请先停止透明捕获再重试');
+    }
+    return warnings.join(' · ');
   });
   const displayPort = computed(() =>
     isRunning.value ? proxyStatus.value.port || proxyPort.value : proxyPort.value
@@ -232,23 +261,52 @@ export function useSniffProxyControl({ applySessionBatch }) {
     }
   };
 
+  // 防止较早的轮询在停止或恢复后覆盖新状态。
+  let proxyRead = 0;
+  let redirectRead = 0;
   const refreshProxyStatus = async () => {
+    const read = ++proxyRead;
     try {
       const st = await GoApp.GetCaptureStatus();
-      proxyStatus.value = { ...proxyStatus.value, ...st };
+      if (read !== proxyRead) return;
+      proxyStatus.value = { ...proxyStatus.value, draining: false, systemProxyState: '', systemProxyMessage: '', ...st };
       isRunning.value = st.running;
+      if (st.running || st.draining) sync.observe(st.revision);
+      return st;
     } catch (e) {
       console.error(e);
     }
   };
 
   const refreshGlobalRedirectStatus = async () => {
+    const read = ++redirectRead;
     try {
       const st = await GoApp.GetGlobalRedirectStatus();
+      if (read !== redirectRead) return;
       globalRedirectStatus.value = { ...globalRedirectStatus.value, ...st };
-      transparentRunning.value = Boolean(st.shimRunning && st.windivertReady);
     } catch (e) {
       console.error(e);
+    }
+  };
+  const refreshCaptureState = async () => {
+    const [status] = await Promise.all([refreshProxyStatus(), refreshGlobalRedirectStatus()]);
+    if (status && refreshInterval && !isRunning.value && !transparentRunning.value && !proxyStatus.value.draining) {
+      await finishStop();
+    }
+    return status;
+  };
+
+  const retrySystemProxyRestore = async () => {
+    if (!canRetrySystemProxyRestore.value || restoreBusy.value) return;
+    restoreBusy.value = true;
+    try {
+      const message = await GoApp.RetrySystemProxyRestore();
+      showNotification({ message, type: STATUS_TYPE.SUCCESS });
+    } catch (e) {
+      toastError(String(e?.message || e));
+    } finally {
+      await refreshProxyStatus();
+      restoreBusy.value = false;
     }
   };
 
@@ -257,7 +315,7 @@ export function useSniffProxyControl({ applySessionBatch }) {
 
   const bindSniffEvents = () => {
     if (unsubscribeSniff) return;
-    unsubscribeSniff = Events.On('sniff-session-batch', ({ data: batch }) => applySessionBatch(batch));
+    unsubscribeSniff = Events.On('sniff-session-batch', ({ data: batch }) => sync.receive(batch));
     unsubscribeSniffWarn = Events.On('sniff-capture-warn', ({ data: msg }) => {
       if (msg) toastWarning(String(msg));
       void refreshProxyStatus();
@@ -286,13 +344,22 @@ export function useSniffProxyControl({ applySessionBatch }) {
   const startAutoRefresh = () => {
     stopAutoRefresh();
     bindSniffEvents();
-    refreshInterval = setInterval(() => {
-      void refreshProxyStatus();
-      void refreshGlobalRedirectStatus();
+    sync.start(proxyStatus.value.revision);
+    let polling = false;
+    refreshInterval = setInterval(async () => {
+      // 慢查询若反复被下一轮心跳取代，可能一直收不到最后一次排空结果。
+      if (polling) return;
+      polling = true;
+      try {
+        await refreshCaptureState();
+      } finally {
+        polling = false;
+      }
     }, 2000);
   };
 
   const stopAutoRefresh = () => {
+    sync.stop();
     unbindSniffEvents();
     if (refreshInterval) {
       clearInterval(refreshInterval);
@@ -368,6 +435,7 @@ export function useSniffProxyControl({ applySessionBatch }) {
       proxyStatus.value = {
         ...proxyStatus.value,
         running: true,
+        systemProxyState: '',
         host: listenHost.value,
         port: proxyPort.value,
         mitmEnabled: enableMITM.value,
@@ -378,6 +446,7 @@ export function useSniffProxyControl({ applySessionBatch }) {
       void refreshProxyStatus();
       void loadSniffSessionsFromBackend();
     } catch (e) {
+      await refreshCaptureState();
       await showSniffStartGuide(e, {
         mode: 'http',
         actionLabel: '启动代理',
@@ -387,17 +456,34 @@ export function useSniffProxyControl({ applySessionBatch }) {
     }
   };
 
+  const finishStop = async () => {
+    stopAutoRefresh();
+    // 后台已全部写完，最后一批摘要可能尚未发送。
+    if (await loadSniffSessionsFromBackend({ preserveRange: true })) sync.updateSelected();
+  };
+
+  const refreshAfterStop = async () => {
+    // 监听可能已经停止，但恢复系统代理失败，仍要读取实际状态。
+    await Promise.all([refreshProxyStatus(), refreshGlobalRedirectStatus()]);
+    if (isRunning.value || transparentRunning.value) return;
+    if (proxyStatus.value.draining) {
+      if (!refreshInterval) startAutoRefresh();
+      return;
+    }
+    await finishStop();
+  };
+
   const stopCapture = async () => {
     try {
       const result = await GoApp.StopCapture();
       isRunning.value = false;
-      transparentRunning.value = false;
-      proxyStatus.value = { ...proxyStatus.value, running: false };
-      stopAutoRefresh();
+      proxyStatus.value = { ...proxyStatus.value, running: false, transparentMode: false };
+      globalRedirectStatus.value = { ...globalRedirectStatus.value, shimRunning: false, windivertReady: false };
       showNotification({ message: result || '代理已停止', type: STATUS_TYPE.SUCCESS });
-      void refreshProxyStatus();
     } catch (e) {
       toastError(String(e));
+    } finally {
+      await refreshAfterStop();
     }
   };
 
@@ -421,7 +507,7 @@ export function useSniffProxyControl({ applySessionBatch }) {
         persistSniffConfig();
         const result = await GoApp.StartTransparentCapture(listenHost.value, proxyPort.value, 8889);
         isRunning.value = true;
-        await Promise.all([refreshGlobalRedirectStatus(), refreshProxyStatus()]);
+        await refreshCaptureState();
         startAutoRefresh();
         void loadSniffSessionsFromBackend();
         showNotification({ message: result, type: STATUS_TYPE.SUCCESS });
@@ -432,25 +518,30 @@ export function useSniffProxyControl({ applySessionBatch }) {
         return;
       }
       const result = await GoApp.StartGlobalRedirect(8889, true);
-      await Promise.all([refreshGlobalRedirectStatus(), refreshProxyStatus()]);
+      await refreshCaptureState();
       showNotification({ message: result, type: STATUS_TYPE.SUCCESS });
     } catch (e) {
-      if (e !== 'cancel') toastError(formatTransparentError(e));
+      if (e !== 'cancel') {
+        await refreshCaptureState();
+        toastError(formatTransparentError(e));
+      }
     } finally {
       transparentBusy.value = false;
     }
   };
 
   const stopTransparentCapture = async () => {
+    if (transparentMode.value && !globalRedirectStatus.value.shimRunning) {
+      return stopCapture();
+    }
     transparentBusy.value = true;
     try {
       const result = await GoApp.StopGlobalRedirect();
-      transparentRunning.value = false;
-      await Promise.all([refreshGlobalRedirectStatus(), refreshProxyStatus()]);
       showNotification({ message: result, type: STATUS_TYPE.SUCCESS });
     } catch (e) {
       toastError(formatTransparentError(e, '停止透明捕获失败'));
     } finally {
+      await refreshAfterStop();
       transparentBusy.value = false;
     }
   };
@@ -476,11 +567,26 @@ export function useSniffProxyControl({ applySessionBatch }) {
     if (!isRunning.value) persistSniffConfig();
   });
 
-  const initSniffView = async () => {
+  const shouldRefresh = () => isRunning.value || transparentRunning.value || proxyStatus.value.draining;
+
+  const resumeSniffView = async (current = () => true) => {
+    const status = await refreshCaptureState();
+    if (!current()) return;
+    const since = captureRevision.value;
+    const known = Number.isSafeInteger(since) && Number.isSafeInteger(status?.revision) && status.revision >= since;
+    // 重新激活时沿用已有游标。活动抓包只补缺失的变更，静止且版本相同无需读历史。
+    if (!known || (!shouldRefresh() && since !== status.revision)) {
+      const loaded = await loadSniffSessionsFromBackend({ preserveRange: true, reconcile: true });
+      if (!current()) return;
+      if (loaded) sync.updateSelected();
+    }
+    if (shouldRefresh()) startAutoRefresh();
+  };
+
+  const initSniffView = async (current = () => true) => {
     syncMITMFromCert();
     await loadCertStatus();
-    await refreshProxyStatus();
-    await refreshGlobalRedirectStatus();
+    await refreshCaptureState();
     // Migrate an older local opt-out. Enabling body persistence always requires
     // an explicit toggle, including after a failed or stale status read.
     if (proxyStatus.value.persistBodies === false) {
@@ -495,18 +601,17 @@ export function useSniffProxyControl({ applySessionBatch }) {
     } catch {
       /* 后端未就绪时忽略 */
     }
-    if (isRunning.value) {
-      startAutoRefresh();
-    }
+    if (current() && shouldRefresh()) startAutoRefresh();
   };
 
   return {
     listenHost, portDraft, addrDraft, enableMITM, isRunning, transparentRunning, transparentBusy,
     httpAutoDissect, persistBodies, proxyStatus, transparentMode, storeUsageLabel, certStatus,
+    captureWarning, canRetrySystemProxyRestore, restoreBusy, retrySystemProxyRestore, refreshCaptureState,
     globalRedirectStatus, displayPort, displayHost, displayAddr, sslEnabled, sslTooltip,
     onPersistBodiesToggle, setHTTPAutoDissectEnabled, applyPort, applyAddr, onSslClick,
     refreshProxyStatus, startAutoRefresh, stopAutoRefresh, installCert, regenerateCert,
     openCertDir, startCapture, stopCapture, startTransparentCapture, stopTransparentCapture,
-    runDiagnose, initSniffView,
+    runDiagnose, initSniffView, resumeSniffView,
   };
 }
