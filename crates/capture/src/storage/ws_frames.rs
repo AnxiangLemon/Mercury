@@ -151,7 +151,11 @@ impl CaptureStore {
         // payloads is necessary, including on a failed SQLite transaction.
         let mut held = req.ws_retained_bytes;
         let mut evicted = 0;
-        let mut tail = VecDeque::with_capacity(frames.len().min(MAX_RETAINED));
+        let mut tail = if self.is_temporary() {
+            VecDeque::new()
+        } else {
+            VecDeque::with_capacity(frames.len().min(MAX_RETAINED))
+        };
         let mut last = req.ws_messages.back().map(|m| m.index);
         for frame in frames {
             if last.is_some_and(|index| frame.index <= index) {
@@ -169,6 +173,10 @@ impl CaptureStore {
             *size = size.saturating_add(frame.size);
             if frame.truncated {
                 summary.ws_truncated_count = summary.ws_truncated_count.saturating_add(1);
+            }
+            if self.is_temporary() {
+                // Task pages expose wire sizes and counts only.
+                continue;
             }
             let full = req.ws_messages.len() - evicted + tail.len() >= MAX_RETAINED;
             let credit = if full {
@@ -201,7 +209,11 @@ impl CaptureStore {
         }
         summary.total_size = summary.request_size.saturating_add(summary.response_size);
         summary.ws_retained_count = req.ws_messages.len() - evicted + tail.len();
-        let stored_bytes = req.stored_bytes_with_ws(held);
+        let stored_bytes = if self.is_temporary() {
+            req.stored_bytes
+        } else {
+            req.stored_bytes_with_ws(held)
+        };
         if self.writes_history() {
             let mut guard = self.db.lock().map_err(|_| "数据库锁异常")?;
             let conn = guard.as_mut().ok_or("会话数据库未打开")?;

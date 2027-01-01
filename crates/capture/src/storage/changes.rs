@@ -45,6 +45,10 @@ impl CaptureStore {
     pub(super) fn note_change(&self, id: &str) -> u64 {
         let mut log = self.changes.lock();
         log.latest += 1;
+        if self.is_temporary() {
+            // Private pages use only a revision, never the shared delta API.
+            return log.latest;
+        }
         if log.ids.len() == WINDOW {
             log.ids.pop_front();
         }

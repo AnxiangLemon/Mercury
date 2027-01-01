@@ -24,6 +24,7 @@ pub(super) struct Sender {
     tx: mpsc::Sender<Option<Queued>>,
     budget: Arc<Semaphore>,
     monitor: Arc<monitor::Counters>,
+    count_only: bool,
     dropped: Arc<Mutex<WsDropped>>,
 }
 
@@ -46,13 +47,18 @@ impl Sender {
             + frame.content_raw.capacity()
             + frame.text.capacity()
             + frame.content_hex.capacity();
-        if let Ok(slot) = self.tx.try_reserve()
+        if !self.count_only
+            && let Ok(slot) = self.tx.try_reserve()
             && let Ok(permit) = self.budget.clone().try_acquire_many_owned(bytes as u32)
         {
             slot.send(Some(Queued { frame, permit }));
             return;
         }
-        self.monitor.ws_queue_drop();
+        // Private tasks never show frame contents. Coalesce wire counts in
+        // place instead of retaining even a pending batch of payloads.
+        if !self.count_only {
+            self.monitor.ws_queue_drop();
+        }
         let mut dropped = self.dropped.lock();
         dropped.account(&frame);
         if dropped.count == 1 {
@@ -69,6 +75,7 @@ pub(super) fn start(mgr: Arc<CaptureManager>, id: String, seq: i64) -> Sender {
         tx,
         budget: mgr.ws_budget.clone(),
         monitor: mgr.monitor.clone(),
+        count_only: mgr.store.is_temporary(),
         dropped: dropped.clone(),
     };
     // The relay is cancellation-scoped. Dropping its sender closes the
@@ -146,7 +153,7 @@ async fn write_loop(
                 }
                 write_failed = error.is_some();
                 if let Some(summary) = summary {
-                    if !warned && summary.ws_dropped_count != 0 {
+                    if !warned && summary.ws_dropped_count != 0 && !mgr.store.is_temporary() {
                         warned = true;
                         mgr.emit_warn("WebSocket 有消息未保留，详情中可查看累计数量");
                     }

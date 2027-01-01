@@ -19,12 +19,12 @@ pub(crate) struct DiagnosticPage {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiagnosticRow {
-    id: String,
+    pub(super) id: String,
     pub(super) seq: i64,
     timestamp: DateTime<Utc>,
-    method: String,
+    pub(super) method: String,
     pub(super) url: String,
-    http_version: String,
+    pub(super) http_version: String,
     status_code: i32,
     failed: bool,
     duration: i64,
@@ -33,7 +33,7 @@ pub(crate) struct DiagnosticRow {
     request_size: usize,
     response_size: usize,
     total_size: usize,
-    content_type: String,
+    pub(super) content_type: String,
 }
 
 impl DiagnosticRow {

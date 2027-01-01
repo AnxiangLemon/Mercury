@@ -699,9 +699,13 @@ impl CaptureStore {
         if req.ws_messages.len() > ws_frames::MAX_RETAINED {
             return None;
         }
-        ws_frames::prepare_full(&mut req).ok()?;
-        req.body_file_bytes = self.file_bytes(&req);
-        req.stored_bytes = req.stored_bytes_with_ws(req.ws_retained_bytes);
+        if self.is_temporary() {
+            req = temporary::retain_preview(req);
+        } else {
+            ws_frames::prepare_full(&mut req).ok()?;
+            req.body_file_bytes = self.file_bytes(&req);
+            req.stored_bytes = req.stored_bytes_with_ws(req.ws_retained_bytes);
+        }
         if finalizing && !self.fits_budget(old_bytes, req.stored_bytes) {
             drop_sse_timeline(&mut req);
         }
@@ -735,10 +739,10 @@ impl CaptureStore {
             self.seq_counter
                 .fetch_max(req.seq as u64, Ordering::Relaxed);
         }
-        if req.status_class.is_empty() && req.status_code > 0 {
+        if !self.is_temporary() && req.status_class.is_empty() && req.status_code > 0 {
             req.status_class = status_class(req.status_code);
         }
-        if req.content_category.is_empty() {
+        if !self.is_temporary() && req.content_category.is_empty() {
             req.content_category = content_category(&req.content_type);
         }
 
@@ -866,7 +870,12 @@ impl CaptureStore {
         } = progress;
         let old = req.stored_bytes;
         let mut retained = old - req.sse_timeline_bytes();
-        if let Some(body) = preview
+        if self.is_temporary() {
+            if let Some(body) = preview {
+                truncated |= self.update_task_preview(req, body, stats.is_some_and(|s| !s.encoded));
+                retained = req.stored_bytes;
+            }
+        } else if let Some(body) = preview
             && req.resp_body_file.is_none()
         {
             let prefix = req.resp_body_raw.len();
@@ -897,7 +906,9 @@ impl CaptureStore {
                 }
             }
         }
-        if let Some(stats) = stats {
+        if let Some(stats) = stats
+            && !self.is_temporary()
+        {
             req.sse_stats
                 .get_or_insert_with(Box::default)
                 .as_mut()
