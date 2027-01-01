@@ -3,7 +3,8 @@
 use super::CaptureStore;
 use crate::types::{CaptureRequest, CaptureTimings};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::cmp::Reverse;
 use url::{Position, Url};
 
@@ -17,7 +18,7 @@ pub(crate) struct DiagnosticPage {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct DiagnosticRow {
+pub(crate) struct DiagnosticRow {
     id: String,
     pub(super) seq: i64,
     timestamp: DateTime<Utc>,
@@ -100,7 +101,44 @@ pub(super) fn diagnostic_url(address: &str) -> String {
     )
 }
 
+#[derive(Deserialize)]
+struct WorkspaceKey<'a> {
+    id: &'a str,
+    seq: i64,
+    timestamp: DateTime<Utc>,
+}
+
 impl CaptureStore {
+    /// Read only the referenced sessions. A replacement with the same ID must
+    /// never supply an address or status for a saved workspace entry.
+    pub(crate) fn workspace_summaries(&self, keys: &[Value]) -> Result<Vec<DiagnosticRow>, String> {
+        if keys.len() > 500 {
+            return Err("工作区每批最多读取 500 条会话".into());
+        }
+        if !self.history_load_error().is_empty() {
+            return Err("抓包历史恢复失败，暂时无法核对工作区会话".into());
+        }
+        let keys = keys
+            .iter()
+            .map(WorkspaceKey::deserialize)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "工作区会话引用格式无效")?;
+        let state = self.sessions.read();
+        let mut items: Vec<_> = keys
+            .iter()
+            .filter_map(|key| {
+                let row = state.by_id.get(key.id)?;
+                (row.seq == key.seq && row.timestamp == key.timestamp)
+                    .then(|| DiagnosticRow::from_request(row))
+            })
+            .collect();
+        drop(state);
+        for item in &mut items {
+            item.url = diagnostic_url(&item.url);
+        }
+        Ok(items)
+    }
+
     pub(crate) fn diagnostic_page(&self, before: i64, limit: usize, focus: &str) -> DiagnosticPage {
         let limit = limit.clamp(1, 500);
         let state = self.sessions.read();
@@ -143,7 +181,47 @@ impl CaptureStore {
 mod tests {
     use super::*;
     use mercury_core::Context;
+    use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn workspace_reads_only_matching_references_and_never_loads_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let timestamp = Utc::now();
+        for seq in 1..=3 {
+            store
+                .upsert(CaptureRequest {
+                    id: seq.to_string(),
+                    seq,
+                    timestamp,
+                    url: format!("https://hidden@example.test/{seq}?hidden"),
+                    request_body: "hidden".into(),
+                    response_body: "hidden".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let revision = store.revision();
+        let key = |n: i64| json!({"id": n.to_string(), "seq": n, "timestamp": timestamp});
+        let wrong_seq = json!({"id": "2", "seq": 9, "timestamp": timestamp});
+        let changed = json!({"id": "2", "seq": 2, "timestamp": "2000-01-01T00:00:00Z"});
+        let rows = store
+            .workspace_summaries(&[key(3), wrong_seq, changed, key(8), key(1)])
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].url, "https://example.test/3");
+        assert_eq!(rows[1].id, "1");
+        assert!(!serde_json::to_string(&rows).unwrap().contains("hidden"));
+        assert!(store.workspace_summaries(&[]).unwrap().is_empty());
+        assert!(store.workspace_summaries(&[json!({"id":"1"})]).is_err());
+        assert!(store.workspace_summaries(&vec![key(1); 501]).is_err());
+        assert_eq!(store.revision(), revision);
+        store.delete("1");
+        assert!(store.workspace_summaries(&[key(1)]).unwrap().is_empty());
+        *store.load_error.write() = "unavailable".into();
+        assert!(store.workspace_summaries(&[key(3)]).is_err());
+    }
 
     #[test]
     fn snapshots_include_phases_but_omit_payloads_and_url_parameters() {

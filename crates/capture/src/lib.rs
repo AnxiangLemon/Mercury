@@ -64,6 +64,7 @@ pub const METHODS: &[&str] = &[
     "GetCaptureChanges",
     "GetCaptureWsPage",
     "GetCaptureSummary",
+    "GetCaptureWorkspaceSummaries",
     "GetCaptureDetail",
     "GetCapturePartChunk",
     "GetSniffRequestBody",
@@ -513,6 +514,13 @@ impl CaptureService {
             "GetCaptureSummary" => {
                 let id = str_arg(args, 0).unwrap_or("");
                 Ok(json!(self.proxy.get_summary(id)?))
+            }
+            "GetCaptureWorkspaceSummaries" => {
+                let keys = args
+                    .first()
+                    .and_then(Value::as_array)
+                    .ok_or("缺少工作区会话引用")?;
+                Ok(json!(self.proxy.store.workspace_summaries(keys)?))
             }
             "GetCaptureDetail" => {
                 let id = str_arg(args, 0).unwrap_or("");

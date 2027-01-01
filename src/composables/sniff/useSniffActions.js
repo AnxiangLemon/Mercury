@@ -59,6 +59,7 @@ export function useSniffActions({
     const items = [
       { label: '打开到 Client', action: 'openInRequest' },
       { label: '在 Diagnostics 中分析', action: 'diagnostics' },
+      { label: '加入工作区…', action: 'workspace' },
       { label: '编辑 Protobuf 并重放', action: 'editProto' },
       { label: '用解析器解析', action: 'httpDissect' },
       { label: '复制 URL', action: 'copyUrl' },
@@ -191,9 +192,10 @@ export function useSniffActions({
     return { target: { ...detail, headers }, bytes: payloadBytes({ text: base64, kind: 'base64' }) };
   }
 
-  const handleContextAction = async (action) => {
+  const handleContextAction = async (action, showWorkspaces = null) => {
     const session = contextSession.value;
     if (!session) return;
+    if (action === 'workspace') return showWorkspaces?.(session);
     if (action === 'diagnostics') return openDiagnostics(session);
     if (action === 'redactedHar') return exportSniffHAR(true, session);
     if (action === 'openInRequest') {

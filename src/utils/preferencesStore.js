@@ -40,6 +40,9 @@ function defaultPreferences() {
     notes: {
       view: 'active',
     },
+    sniffWorkspaces: {
+      groups: [],
+    },
   }
 }
 

@@ -1,10 +1,16 @@
 <template>
   <div class="sniff-proxy">
     <HistoryControls ref="historyControls">
+      <el-button size="small" class="sniff-workspace-toggle" @click="showWorkspaces(selected)">会话工作区</el-button>
       <el-button size="small" class="sniff-compare-toggle" :aria-pressed="compareMode" @click="toggleComparison">
         {{ compareMode ? '退出对比' : '会话对比' }}
       </el-button>
     </HistoryControls>
+    <SniffWorkspaceDialog
+      ref="workspaces"
+      @locate="key => openSession(key.id, key)"
+      @export-redacted="selection => harExport = { selection }"
+    />
     <div v-if="compareMode" class="sniff-compare-hint" role="status">
       <span v-if="!baseline">点击列表首列的“设基准”，再选择另一条会话对比。</span>
       <template v-else>
@@ -15,7 +21,12 @@
       </template>
     </div>
     <SniffCompareDialog v-if="comparison" :comparison="comparison" @swap="swapBaseline" @close="closeComparison" />
-    <SniffHarExportDialog v-if="harExport" :sessions="harExport" @close="harExport = null" />
+    <SniffHarExportDialog
+      v-if="harExport"
+      :sessions="harExport"
+      :selection="harExport.selection"
+      @close="harExport = null"
+    />
     <div v-if="searchTarget" class="sniff-search-return">
       <el-button link type="primary" size="small" @click="backToSearch">返回搜索结果</el-button>
       <span>#{{ searchTarget.seq }} · {{ searchTarget.label }}<template v-if="searchTarget.match.offset != null"> · 字节偏移 {{ searchTarget.match.offset }}</template></span>
@@ -91,6 +102,9 @@
                 <span v-if="selected.totalSize > 0" class="side-meta-item" title="大小">
                   {{ formatBytes(selected.totalSize) }}
                 </span>
+                <button type="button" class="detail-close-btn" title="加入工作区" aria-label="加入工作区" @click="showWorkspaces(selected)">
+                  <el-icon :size="15"><FolderAdd /></el-icon>
+                </button>
                 <button type="button" class="detail-close-btn" title="关闭详情 (Esc)" @click="closeDetail">
                   <el-icon :size="15"><Close /></el-icon>
                 </button>
@@ -434,14 +448,14 @@
     <ContextMenu
       ref="contextMenuRef"
       :menu-items="contextMenuItems"
-      @select="handleContextAction"
+      @select="handleContextAction($event, showWorkspaces)"
     />
   </div>
 </template>
 
 <script setup>
 import { ref, watch, computed, h, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue';
-import { Close, CopyDocument, Connection, Grid } from '@element-plus/icons-vue';
+import { Close, CopyDocument, Connection, Grid, FolderAdd } from '@element-plus/icons-vue';
 import { historyHost, historyLoading } from '@/composables/useSniffSessions';
 import { useCaptureProxy } from '@/composables/useCaptureProxy';
 import { useSniffCompare } from '@/composables/sniff/useSniffCompare';
@@ -450,6 +464,7 @@ import { GetCaptureSummary } from '@/desktop/api';
 import { toastWarning } from '@/utils/notification';
 import SniffCompareDialog from './SniffCompareDialog.vue';
 import SniffHarExportDialog from './SniffHarExportDialog.vue';
+import SniffWorkspaceDialog from './SniffWorkspaceDialog.vue';
 import { useSniffSearchNavigation } from '@/composables/sniff/useSniffSearchNavigation';
 import HistoryControls from '../HistoryControls.vue';
 import SseTimeline from './SseTimeline.vue';
@@ -482,14 +497,15 @@ const emit = defineEmits([
 const tableRef = ref(null);
 const mainRef = ref(null);
 const historyControls = ref(null);
+const workspaces = ref(null);
 const contextMenuRef = ref(null);
 const { compareMode, baseline, compareTarget, comparison, pickComparison, swapBaseline,
   closeComparison, resetBaseline, toggleComparison } = useSniffCompare();
 watch(() => props.active, active => {
-  if (!active) {
-    closeComparison();
-    harExport.value = null;
-  }
+  if (active) return;
+  closeComparison();
+  harExport.value = null;
+  workspaces.value?.close();
 });
 
 const localActiveFilter = ref('all');
@@ -922,6 +938,10 @@ async function backToSearch() {
   if (await returnToSearch()) emit('return-search');
 }
 
+function showWorkspaces(session) {
+  workspaces.value?.open(displaySessions.value, session);
+}
+
 /** 外部跳转先等历史同步完成，避免初始化的第一页覆盖要定位的旧会话。 */
 async function openSession(id, key = null) {
   const generation = pageGeneration;
@@ -1011,7 +1031,8 @@ defineExpose({
 let pageGeneration = 0;
 let viewReady = Promise.resolve();
 function handleProxyKeydown(event) {
-  if (!comparison.value && !harExport.value && !event.target?.closest?.('.request-compare, .sniff-har-dialog')) {
+  if (!workspaces.value?.visible && !comparison.value && !harExport.value &&
+      !event.target?.closest?.('.request-compare, .sniff-har-dialog, .sniff-workspaces, .capture-tasks-dialog')) {
     onGlobalKeydown(event);
   }
 }
@@ -1035,6 +1056,7 @@ onDeactivated(() => {
   pageGeneration++;
   closeComparison();
   harExport.value = null;
+  workspaces.value?.close();
   stopAutoRefresh();
 });
 
