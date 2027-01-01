@@ -439,6 +439,49 @@ async function pagedSearch(t, total) {
   return { p, paging }
 }
 
+test('工作区跳转和历史校准重叠时不把单独补入的旧会话当成已删除', async t => {
+  const { p } = await pagedSearch(t, 1000)
+  p.activeFilter.value = 'all'
+  p.searchText.value = 'a.test'
+  const read = mock.page
+  const delayed = Promise.withResolvers()
+  mock.page = () => delayed.promise
+  const snapshot = ui.loadSniffSessionsFromBackend({ preserveRange: true, reconcile: true })
+  const reveal = p.revealSession('local1', undefined, 'a.test')
+  await settle()
+  delayed.resolve(read(0, 500, 'a.test'))
+  await snapshot
+  assert.equal((await reveal)?.seq, 1)
+  assert.equal(ui.loadedSniffSession('local1')?.seq, 1)
+  assert.equal(ui.historyDelta.value.removed, false)
+  assert.equal(ui.sniffSessions.value.length, 501)
+  assert.equal(p.searchText.value, 'a.test')
+})
+
+test('校准发生在定位读取摘要期间时重新核对，清空则取消定位', async t => {
+  const { p } = await pagedSearch(t, 1000)
+  p.activeFilter.value = 'all'
+  p.searchText.value = ''
+  const delayed = Promise.withResolvers()
+  mock.summary = () => delayed.promise
+  const reveal = p.revealSession('local1', undefined, 'a.test')
+  await settle()
+  await ui.loadSniffSessionsFromBackend({ preserveRange: true, reconcile: true })
+  mock.summary = id => ({ ...row(id), revision: 3 })
+  delayed.resolve({ ...row('local1'), revision: 2 })
+  assert.equal((await reveal)?.revision, 3)
+
+  const pending = Promise.withResolvers()
+  mock.page = () => pending.promise
+  const snapshot = ui.loadSniffSessionsFromBackend({ preserveRange: true, reconcile: true })
+  const cancelled = p.revealSession('local2', undefined, 'a.test')
+  ui.clearSniffSessions()
+  pending.resolve({ items: [], hasMore: false })
+  await snapshot
+  assert.equal(await cancelled, undefined)
+  assert.equal(ui.sniffSessions.value.length, 0)
+})
+
 test('5 万条历史单独定位最早会话，停机校准和跨域返回都只读取首页与目标', async t => {
   const { p, paging } = await pagedSearch(t, 50_000)
   p.activeFilter.value = 'all'

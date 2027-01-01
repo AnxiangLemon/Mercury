@@ -80,6 +80,16 @@ let loadSeq = 0;
 export function snapshotGeneration() { return loadSeq; }
 /** 当前有效快照的序号；非 0 表示有加载在途，增量先入队等快照落地后重放 */
 let activeLoadSeq = 0;
+// 自动校准只重读开始时的范围。定位应等它落地再补入旧行，切换视图或清空则取消旧定位。
+let viewSeq = 0;
+let refreshing = null;
+let finishRefresh = null;
+
+function endRefresh() {
+  finishRefresh?.();
+  refreshing = finishRefresh = null;
+}
+
 let pendingOps = [];
 let pendingBatch = null;
 
@@ -137,7 +147,13 @@ export async function loadSniffSessionsFromBackend({
   const sameHost = hostKey(selectedHost) === hostKey(historyHost.value);
   // 停机快照包含此前所有增量。先合并在途旧快照排队的操作，避免回放时覆盖终态。
   const settling = (preserveRange || reconcile) && !earlier && sameHost;
-  if (settling) flushPendingOps();
+  if (settling) {
+    refreshing ??= new Promise(resolve => { finishRefresh = () => resolve(undefined); });
+    flushPendingOps();
+  } else {
+    viewSeq = seq;
+    endRefresh();
+  }
   // 尾批可能带来新会话。保留旧分页边界，不能只按行数回读而挤掉最早的会话。
   const range = settling ? loadedSniffRange() : { minSeq, extra };
   const floor = earlier ? 0 : range.minSeq;
@@ -201,27 +217,39 @@ export async function loadSniffSessionsFromBackend({
       activeLoadSeq = 0;
       flushPendingOps();
       historyLoading.value = false;
+      endRefresh();
     }
   }
 }
 
 export async function ensureSniffSessionVisible(id, current = () => true, targetHost = '') {
-  if (!current() || sniffSessionIndex.has(id)) return;
+  if (!current()) return;
   // 同域的旧会话可以单独补入当前页，保留已加载的历史和翻页游标。
-  const changeHost = historyHost.value && hostKey(targetHost) !== hostKey(historyHost.value);
+  const changeHost = !sniffSessionIndex.has(id) && historyHost.value && hostKey(targetHost) !== hostKey(historyHost.value);
   if (changeHost && !(await loadSniffSessionsFromBackend({ host: '', current }))) return;
-  if (!current() || sniffSessionIndex.has(id)) return;
-  const seq = loadSeq;
-  try {
-    const row = await GoApp.GetCaptureSummary(id);
-    if (historyHost.value && hostKey(row?.host) !== hostKey(historyHost.value)) return;
-    if (seq === loadSeq && current() && row?.id === id && !sniffSessionIndex.has(id)) {
-      sniffSessions.value = sortSessions([...sniffSessions.value, row]);
-      rebuildIndex(sniffSessions.value);
-      historyPageRevision.value += 1;
+  const view = viewSeq;
+  while (current() && view === viewSeq) {
+    if (refreshing) {
+      await refreshing;
+      continue;
     }
-  } catch (e) {
-    if (seq === loadSeq && current()) toastError(e?.message || String(e));
+    if (sniffSessionIndex.has(id)) return;
+    const seq = loadSeq;
+    try {
+      const row = await GoApp.GetCaptureSummary(id);
+      // 读摘要期间若又校准过，不能拿旧结果覆盖更新或恢复已删除的行。
+      if (seq !== loadSeq) continue;
+      if (historyHost.value && hostKey(row?.host) !== hostKey(historyHost.value)) return;
+      if (current() && row?.id === id && !sniffSessionIndex.has(id)) {
+        sniffSessions.value = sortSessions([...sniffSessions.value, row]);
+        rebuildIndex(sniffSessions.value);
+        historyPageRevision.value += 1;
+      }
+    } catch (e) {
+      if (seq !== loadSeq) continue;
+      if (current()) toastError(e?.message || String(e));
+    }
+    return;
   }
 }
 
@@ -255,6 +283,8 @@ export function removePrunedSessions(ids) {
 export function clearSniffSessions() {
   // 作废在途快照与增量队列，防止清空后又被旧加载结果填回来。
   loadSeq += 1;
+  viewSeq = loadSeq;
+  endRefresh();
   activeLoadSeq = 0;
   pendingOps = [];
   pendingBatch = null;
