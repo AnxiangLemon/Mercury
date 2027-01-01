@@ -397,12 +397,12 @@ export function useSniffDetailView({
     () => {
       // 新会话详情还在加载时，摘要里没有 body，不能据此把“响应体”降级成“原始”。
       if (detailLoading.value) return;
+      // 耗时与规则页对所有会话可见，不依赖正文或解析结果是否存在。
+      if (sideTab.value === 'timing' || sideTab.value === 'rules') return;
       if (sideTab.value === 'messages' && isWsSession.value) return;
       if (sideTab.value === 'sse' && isSseSession.value) return;
       if (sideTab.value === 'dissect' && showDissectTab.value) return;
       if (sideTab.value === 'dissect' && !showDissectTab.value) {
-        // 详情加载中可能暂时没有解析标记，勿抢先跳到请求
-        if (detailLoading.value) return;
         sideTab.value = 'req';
         return;
       }

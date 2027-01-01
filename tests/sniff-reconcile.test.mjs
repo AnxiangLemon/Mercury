@@ -5,6 +5,7 @@ import { loadModule } from './load-module.mjs'
 const ui = await loadModule([
   'composables/useSniffSessions.js', 'composables/sniff/useSniffSync.js',
   'composables/sniff/useSniffSelection.js', 'composables/sniff/useSniffDetailParts.js',
+  'composables/sniff/useSniffDetailView.js',
   'composables/sniff/wsPages.js', 'desktop/api.js',
 ], {
   'utils/notification.js': 'export const toastError = message => { throw Error(message) }',
@@ -166,6 +167,7 @@ async function selectSocket(t) {
   const selected = ref(null), selectedId = ref(null), active = ref(true)
   const selectedWsIndex = ref(-1), wsViewMode = ref('text')
   const sideTab = ref('req')
+  const detailLoading = ref(false), resTab = ref('raw')
   const parts = ui.useSniffDetailParts({ selectedId })
   const calls = []
   mock.detail = (id, includeFrames) => {
@@ -177,15 +179,46 @@ async function selectSocket(t) {
     ...parts, selectedId, selected, active, selectedWsIndex, wsViewMode,
     selectedWsFrame: ui.computed(() => selected.value?.wsMessages?.[selectedWsIndex.value]),
     detailVisible: ref(true), sideTab, showDissectTab: ref(false),
-    detailLoading: ref(false), resTab: ref('raw'), showResRawTab: ref(true),
+    detailLoading, resTab, showResRawTab: ref(true),
     reqBodyExpanded: ref(false), resBodyExpanded: ref(false), syncBodyViewModes() {},
     displaySessions: sniffSessions, containsVisible: id => !!loadedSniffSession(id),
   }))
   t.after(() => { selection.closeDetail(); scope.stop(); ui.clearSniffSessions() })
   await selection.onRowClick(initial)
   assert.equal(selectedWsIndex.value, 2)
-  return { ...selection, ...parts, calls, selected, active, selectedWsIndex, wsViewMode, sideTab }
+  function watchDetailTabs(read) {
+    scope.run(() => ui.useSniffDetailView({
+      ...parts, selected, selectedId, active, selectedWsIndex, wsViewMode, sideTab, detailLoading, resTab,
+      reqTab: ref('raw'), reqViewMode: ref('text'), resViewMode: ref('text'), running: ref(false),
+      ensureDetailPart: read,
+    }))
+  }
+  return { ...selection, ...parts, calls, selected, active, selectedWsIndex, wsViewMode, sideTab, watchDetailTabs }
 }
+
+test('详情视图不会在加载完成后覆盖耗时或规则页，也不触发请求报文读取', async t => {
+  const v = await selectSocket(t)
+  const reads = []
+  v.watchDetailTabs(part => reads.push(part))
+  for (const tab of ['timing', 'rules']) {
+    const detail = Promise.withResolvers()
+    mock.detail = () => detail.promise
+    const first = row(2, 2, { protocol:'HTTP' })
+    const pending = v.onRowClick(first)
+    v.sideTab.value = tab
+    await settle()
+    detail.resolve(first)
+    await pending
+    await settle()
+    assert.equal(v.sideTab.value, tab)
+    const next = row(3, 3, { protocol:'HTTPS' })
+    mock.detail = () => next
+    await v.onRowClick(next)
+    await settle()
+    assert.equal(v.sideTab.value, tab)
+  }
+  assert.deepEqual(reads, [])
+})
 
 test('规则页保留用户在详情加载期间的选择，切换到 WS 和 SSE 仍默认进入消息与事件', async t => {
   const v = await selectSocket(t)

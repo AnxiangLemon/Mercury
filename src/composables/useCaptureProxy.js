@@ -27,7 +27,7 @@ export function useCaptureProxy({
   const detailVisible = ref(false);
   const detailLoading = ref(false);
 
-  const sideTab = ref('req'); // dissect | req | res | messages
+  const sideTab = ref('req'); // req | res | timing | rules | messages | sse | dissect
   const reqTab = ref('raw');
   const resTab = ref('raw');
   const reqViewMode = ref('text');
