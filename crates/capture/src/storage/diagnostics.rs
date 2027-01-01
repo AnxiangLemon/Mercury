@@ -15,14 +15,14 @@ pub(crate) struct DiagnosticPage {
     has_more: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DiagnosticRow {
+pub(super) struct DiagnosticRow {
     id: String,
-    seq: i64,
+    pub(super) seq: i64,
     timestamp: DateTime<Utc>,
     method: String,
-    url: String,
+    pub(super) url: String,
     http_version: String,
     status_code: i32,
     failed: bool,
@@ -36,7 +36,7 @@ struct DiagnosticRow {
 }
 
 impl DiagnosticRow {
-    fn from_request(row: &CaptureRequest) -> Self {
+    pub(super) fn from_request(row: &CaptureRequest) -> Self {
         let address = row.url.split(['?', '#']).next().unwrap_or_default();
         let mime = row
             .content_type
@@ -86,7 +86,7 @@ impl DiagnosticRow {
     }
 }
 
-fn diagnostic_url(address: &str) -> String {
+pub(super) fn diagnostic_url(address: &str) -> String {
     let Ok(parsed) = Url::parse(address) else {
         return String::new();
     };

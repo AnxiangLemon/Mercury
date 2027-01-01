@@ -3,6 +3,7 @@ mod diagnostics;
 mod export;
 pub mod har;
 pub mod search;
+pub(crate) mod temporary;
 mod ws_frames;
 
 use crate::types::{
@@ -216,6 +217,8 @@ type OnPruned = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 /// Thread-safe HTTP/WS capture session store backed by SQLite + external body files.
 pub struct CaptureStore {
     ctx: Context,
+    // Private loopback jobs never open or borrow the ordinary history database.
+    temporary: Option<temporary::TaskLimits>,
     db: Mutex<Option<Connection>>,
     body_dir: PathBuf,
     sessions: RwLock<StoreState>,
@@ -295,10 +298,28 @@ impl CaptureStore {
             }
         };
 
-        let store = Self {
-            ctx: ctx.clone(),
-            db: Mutex::new(db_conn),
-            body_dir,
+        let store = Self::new_store(ctx, db_conn, policy, load_err, None);
+        if let Err(e) = store.restore_from_db(policy.persist_bodies) {
+            *store.load_error.write() = e;
+        } else if policy.cleanup_pending {
+            // The durable marker is only cleared after SQLite and file cleanup succeed.
+            let _ = store.set_persist_bodies(false);
+        }
+        store
+    }
+
+    fn new_store(
+        ctx: Context,
+        db: Option<Connection>,
+        policy: HistoryPolicy,
+        load_err: String,
+        temporary: Option<temporary::TaskLimits>,
+    ) -> Self {
+        Self {
+            body_dir: ctx.data_dir.join(BODY_DIR_NAME),
+            ctx,
+            temporary,
+            db: Mutex::new(db),
             sessions: RwLock::new(StoreState::default()),
             changes: parking_lot::Mutex::new(changes::ChangeLog::default()),
             seq_counter: AtomicU64::new(0),
@@ -307,15 +328,11 @@ impl CaptureStore {
             load_error: RwLock::new(load_err),
             cleanup_error: RwLock::new(String::new()),
             on_pruned: parking_lot::Mutex::new(None),
-        };
-
-        if let Err(e) = store.restore_from_db(policy.persist_bodies) {
-            *store.load_error.write() = e;
-        } else if policy.cleanup_pending {
-            // The durable marker is only cleared after SQLite and file cleanup succeed.
-            let _ = store.set_persist_bodies(false);
         }
-        store
+    }
+
+    fn writes_history(&self) -> bool {
+        self.temporary.is_none() && self.load_error.read().is_empty()
     }
 
     pub fn set_on_pruned(&self, cb: impl Fn(Vec<String>) + Send + Sync + 'static) {
@@ -572,8 +589,12 @@ impl CaptureStore {
     }
 
     fn fits_budget(&self, old: i64, new: i64) -> bool {
-        new <= old
-            || self.store_bytes().saturating_sub(old).saturating_add(new) <= MAX_CAPTURE_STORE_BYTES
+        let limit = if self.temporary.is_some() {
+            temporary::TASK_MAX_BYTES
+        } else {
+            MAX_CAPTURE_STORE_BYTES
+        };
+        new <= old || self.store_bytes().saturating_sub(old).saturating_add(new) <= limit
     }
 
     fn store_request(
@@ -586,6 +607,12 @@ impl CaptureStore {
             let state = self.sessions.read();
             let old = state.by_id.get(&req.id);
             if old.is_none() && existing_only {
+                return None;
+            }
+            if let Some(task) = &self.temporary
+                && old.is_none()
+                && state.order.len() >= task.max_sessions
+            {
                 return None;
             }
             req.memory_only_bodies |=
@@ -677,7 +704,7 @@ impl CaptureStore {
             req.content_category = content_category(&req.content_type);
         }
 
-        if self.load_error.read().is_empty() {
+        if self.writes_history() {
             let result = self.with_staged_bodies(|created| {
                 self.spill_large_bodies(&mut req, created)?;
                 if pruned.is_empty() {
@@ -890,7 +917,7 @@ impl CaptureStore {
     }
 
     fn persist_update(&self, id: &str, policy: parking_lot::MutexGuard<'_, HistoryPolicy>) {
-        if !self.load_error.read().is_empty() {
+        if !self.writes_history() {
             return;
         }
         let result = self.sessions.read().by_id.get(id).map(|req| {

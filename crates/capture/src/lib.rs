@@ -10,6 +10,7 @@ pub mod rules;
 pub mod settings;
 pub mod storage;
 pub mod sysproxy;
+mod tasks;
 pub mod types;
 
 use crate::breakpoints::PausedFlow;
@@ -40,6 +41,12 @@ pub const METHODS: &[&str] = &[
     "GetGlobalRedirectStatus",
     "GetCaptureHealth",
     "GetCaptureStatus",
+    "StartCaptureTask",
+    "ListCaptureTasks",
+    "GetCaptureTaskPage",
+    "GetCaptureTaskPreview",
+    "StopCaptureTask",
+    "DeleteCaptureTask",
     "DiagnoseHTTPSProxy",
     "RetrySystemProxyRestore",
     "IsElevated",
@@ -112,6 +119,7 @@ pub struct CaptureService {
     ctx: Context,
     isolated: bool,
     transitioning: Arc<tokio::sync::Mutex<()>>,
+    tasks: Arc<tasks::CaptureTasks>,
     pub proxy: Arc<CaptureManager>,
     pub redir: Arc<GlobalRedirectManager>,
     pub nic: Arc<NicManager>,
@@ -208,6 +216,7 @@ impl CaptureService {
             ctx,
             isolated,
             transitioning: Arc::default(),
+            tasks: Arc::default(),
             proxy,
             redir,
             nic,
@@ -217,6 +226,7 @@ impl CaptureService {
 
     /// Graceful shutdown: restore system proxy, stop WinDivert / Helper, stop NIC capture, flush DBs.
     pub fn shutdown(&self) {
+        self.tasks.shutdown();
         self.redir.stop();
         self.proxy.stop_for_shutdown();
         let _ = self.nic.stop();
@@ -297,6 +307,34 @@ impl CaptureService {
             return Err("隔离实例不提供系统集成功能".into());
         }
         match method {
+            "StartCaptureTask" => {
+                let options = serde_json::from_value(args.first().cloned().unwrap_or(Value::Null))
+                    .map_err(|_| "请检查临时任务名称、端口和选项")?;
+                Ok(json!(self.tasks.start(&self.proxy, options).await?))
+            }
+            "ListCaptureTasks" => Ok(json!(self.tasks.list())),
+            "GetCaptureTaskPage" => {
+                let id = str_arg(args, 0).ok_or("需要指定临时任务")?;
+                let before = args.get(1).and_then(Value::as_i64).unwrap_or_default();
+                let limit = usize_arg(args, 2).unwrap_or(100);
+                Ok(json!(self.tasks.page(id, before, limit)?))
+            }
+            "GetCaptureTaskPreview" => {
+                let id = str_arg(args, 0).ok_or("需要指定临时任务")?;
+                let session = str_arg(args, 1).ok_or("需要指定临时会话")?;
+                Ok(json!(self.tasks.preview(id, session)?))
+            }
+            "StopCaptureTask" => {
+                self.tasks
+                    .stop(str_arg(args, 0).ok_or("需要指定临时任务")?)
+                    .await?;
+                Ok(json!(true))
+            }
+            "DeleteCaptureTask" => {
+                self.tasks
+                    .delete(str_arg(args, 0).ok_or("需要指定临时任务")?)?;
+                Ok(json!(true))
+            }
             "StartCapture" => {
                 let host = str_arg(args, 0).unwrap_or("127.0.0.1");
                 let port = u16_arg(args, 1).unwrap_or(DEFAULT_PROXY_PORT);

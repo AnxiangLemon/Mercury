@@ -31,6 +31,7 @@
       </div>
       <div class="workbench-head-right">
         <template v-if="captureView === 'http'">
+          <CaptureTasks :trusted="proxyCertStatus.installed" />
           <el-button
             class="toolbar-icon-btn capture-health-trigger"
             size="small"
@@ -467,6 +468,7 @@ import * as GoApp from '@/desktop/api';
 import CaptureProxy from './capture/CaptureProxy.vue';
 import CaptureNic from './capture/CaptureNic.vue';
 import CaptureHealthPanel from './capture/CaptureHealthPanel.vue';
+import CaptureTasks from './capture/CaptureTasks.vue';
 import DissectorManagerDialog from './capture/DissectorManagerDialog.vue';
 import HttpFilterBar from './capture/HttpFilterBar.vue';
 import { useCommandTarget } from '@/composables/useCommandPalette';
@@ -958,6 +960,9 @@ const stopAnalysis = async () => {
   overflow-wrap: anywhere;
 }
 .view-dot.has-warning { background: var(--el-color-warning); }
+.workbench-header:has(.capture-task-tools) { flex-wrap: wrap; row-gap: 4px; }
+.workbench-head-right:has(.capture-task-tools) { flex-wrap: wrap; margin-left: auto; }
+.workbench-head-right:has(.capture-task-tools) > .el-button { margin-left: 0; }
 @media (max-width: 640px) {
   /* The same action stays available in the proxy settings popover. */
   .capture-container .capture-health-trigger { display: none; }

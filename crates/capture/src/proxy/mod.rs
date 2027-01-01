@@ -135,9 +135,41 @@ impl CaptureManager {
     }
 
     fn with_system_proxy(ctx: Context, sysproxy: SystemProxy, isolated: bool) -> Arc<Self> {
-        let store = Arc::new(CaptureStore::open(ctx.clone()));
+        let store = CaptureStore::open(ctx.clone());
+        let active = load_settings(&ctx).unwrap_or_default();
+        Self::from_parts(ctx, sysproxy, isolated, store, active)
+    }
+
+    /// A private listener has its own store, lifecycle, connection pool and callbacks.
+    /// It never borrows the OS proxy journal or subscribes to automatic dissection.
+    pub(crate) fn temporary(
+        &self,
+        id: &str,
+        limits: crate::storage::temporary::TaskLimits,
+    ) -> Result<Arc<Self>, String> {
+        let ctx = Context::new(self.ctx.data_dir.join("temporary-jobs").join(id));
+        let store = CaptureStore::temporary(ctx.clone(), limits);
+        let mut settings = self.settings();
+        settings.rules_enabled = false;
+        settings.rules.clear();
+        Ok(Self::from_parts(
+            ctx,
+            SystemProxy::isolated(),
+            self.isolated,
+            store,
+            compile_settings(settings)?,
+        ))
+    }
+
+    fn from_parts(
+        ctx: Context,
+        sysproxy: SystemProxy,
+        isolated: bool,
+        store: CaptureStore,
+        mut active: ActiveSettings,
+    ) -> Arc<Self> {
+        let store = Arc::new(store);
         let breakpoints = Arc::new(BreakpointHub::new());
-        let mut active = load_settings(&ctx).unwrap_or_default();
         let profiles = TlsProfiles::for_capture(isolated, &active.settings.ssl.upstream_ca_pem)
             .unwrap_or_else(|err| {
                 // An expired local CA must not reset unrelated host or proxy rules.
@@ -182,6 +214,11 @@ impl CaptureManager {
             on_batch: Mutex::new(None),
             on_warn: Mutex::new(None),
         });
+
+        // A task is queried explicitly. Do not queue its URLs or start a batch publisher.
+        if mgr.store.is_temporary() {
+            return mgr;
+        }
 
         // Clean up any stale local proxy left over from a previous unexpected exit
         if let Err(err) = mgr.sysproxy.recover_stale() {
@@ -252,6 +289,9 @@ impl CaptureManager {
     }
 
     pub fn enqueue_summary(&self, summary: CaptureSummary) {
+        if self.store.is_temporary() {
+            return;
+        }
         let mut pending = self.summaries.lock();
         // UI notifications are best effort. CaptureStore remains the source of truth.
         if pending.len() >= 1024 && !pending.contains_key(&summary.id) {
@@ -2080,6 +2120,9 @@ impl CaptureManager {
     }
 
     async fn record_capture(&self, cap: CaptureRequest) -> bool {
+        if !self.store.accepts_host(&cap.host) {
+            return false;
+        }
         // SQLite serializes writes. Wait on the async side rather than filling
         // Tokio's blocking pool with workers waiting on the same store lock.
         let writer = self.store_writer.clone().lock_owned().await;
@@ -2092,6 +2135,9 @@ impl CaptureManager {
         {
             Ok(Some(summary)) => {
                 self.request_count.fetch_add(1, Ordering::Relaxed);
+                if self.store.is_temporary() {
+                    return true;
+                }
                 let description = format!("{} {}", summary.method, summary.url);
                 {
                     let mut last = self.last_request.write();

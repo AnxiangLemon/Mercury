@@ -202,7 +202,7 @@ impl CaptureStore {
         summary.total_size = summary.request_size.saturating_add(summary.response_size);
         summary.ws_retained_count = req.ws_messages.len() - evicted + tail.len();
         let stored_bytes = req.stored_bytes_with_ws(held);
-        if self.load_error.read().is_empty() {
+        if self.writes_history() {
             let mut guard = self.db.lock().map_err(|_| "数据库锁异常")?;
             let conn = guard.as_mut().ok_or("会话数据库未打开")?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
