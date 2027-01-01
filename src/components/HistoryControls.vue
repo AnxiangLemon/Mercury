@@ -34,6 +34,7 @@ import { toastError, toastSuccess } from '@/utils/notification'
 import { sniffSessions, historyLoading, historyHost, historyHasMore, loadSniffSessionsFromBackend, removePrunedSessions } from '@/composables/useSniffSessions'
 
 const host = ref(historyHost.value)
+defineExpose({ host })
 const historyError = ref('')
 const open = ref(false)
 const automatic = ref(false)

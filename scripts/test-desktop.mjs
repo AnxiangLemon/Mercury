@@ -178,7 +178,7 @@ async function checkSniffHistory() {
       ]},
     },
     headers:{'Content-Encoding':'gzip'},requestBodyDecoded:true,requestBodyTruncated:true,
-    reqBodyB64:Buffer.alloc(525000, 120).toString('base64'),
+    reqBodyB64:Buffer.concat([Buffer.alloc(524992,120),Buffer.from('lastword')]).toString('base64'),
     responseHeaders:{'Content-Encoding':'gzip'},responseBodyDecodeFailed:true,respBodyB64:'YWJj',
   }
   const socket = {
@@ -301,6 +301,29 @@ async function checkSniffHistory() {
   await view.getByRole('button',{name:'取消基准 #2',exact:true}).waitFor()
   await view.getByRole('button',{name:'退出对比',exact:true}).click()
   await view.locator('.ws-msg-detail .body-incomplete-banner').waitFor()
+  await page.getByRole('button',{name:'全局搜索',exact:true}).click()
+  const search = page.locator('.sniff-search-dialog')
+  const input = search.locator('.search-form .el-input__inner').first()
+  for (const [scope,query] of [
+    ['url','preview'],['reqHeader','gzip'],['respHeader','gzip'],
+    ['reqBody','lastword'],['respBody','abc'],['ws','abc'],
+  ]) {
+    await input.fill(query)
+    await search.getByRole('button',{name:'搜索',exact:true}).click()
+    await search.locator('.hit-match[data-scope="'+scope+'"]').first().click()
+    await search.waitFor({state:'hidden'})
+    const mark = view.locator('mark.sniff-search-mark')
+    await mark.first().waitFor()
+    assert.equal(await mark.count(),1)
+    assert.equal(await mark.innerText(),query)
+    if (scope==='ws') assert.equal((await view.locator('.ws-msg-row.active .ws-id').innerText()).trim(),'#1')
+    await view.getByRole('button',{name:'返回搜索结果',exact:true}).click()
+    await search.waitFor()
+    assert.equal(await input.inputValue(),query)
+    await search.locator('.hit-match[data-scope="'+scope+'"]').first().waitFor()
+  }
+  await page.keyboard.press('Escape')
+  await search.waitFor({state:'hidden'})
   console.log('Sniff rollback, revisions, HAR, body previews and WebSocket pages OK')
 }
 

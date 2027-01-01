@@ -1,6 +1,6 @@
 <template>
   <div class="sniff-proxy">
-    <HistoryControls>
+    <HistoryControls ref="historyControls">
       <el-button size="small" class="sniff-compare-toggle" :aria-pressed="compareMode" @click="toggleComparison">
         {{ compareMode ? '退出对比' : '会话对比' }}
       </el-button>
@@ -15,6 +15,14 @@
       </template>
     </div>
     <SniffCompareDialog v-if="comparison" :comparison="comparison" @swap="swapBaseline" @close="closeComparison" />
+    <div v-if="searchTarget" class="sniff-search-return">
+      <el-button link type="primary" size="small" @click="backToSearch">返回搜索结果</el-button>
+      <span>#{{ searchTarget.seq }} · {{ searchTarget.label }}<template v-if="searchTarget.match.offset != null"> · 字节偏移 {{ searchTarget.match.offset }}</template></span>
+      <span role="status">{{ searchPosition.message }}</span>
+      <el-button link title="退出搜索定位，保留当前筛选" aria-label="退出搜索定位" @click="dismissSearch">
+        <el-icon :size="14"><Close /></el-icon>
+      </el-button>
+    </div>
     <!-- 主区域：上列表 + 下详情（Reqable 上下布局） -->
     <div ref="mainRef" class="sniff-main">
       <div class="sniff-top-row" :class="{ 'list-full': !detailVisible }">
@@ -214,6 +222,7 @@
 
               <template v-else-if="sideTab === 'req'">
                 <HttpBodyReader v-if="reqTab === 'body'" :text="reqBodySource" v-model:mode="reqViewMode"
+                  :search-range="searchPosition.range"
                   :key="selected.id" :dormant="detailDormant"
                   :hex="reqHexFlow?.hex || ''" :loading="detailLoading || reqHexLoading || reqBodyLoading"
                   :note="reqHexFlow?.note || ''" :truncated="!!selected?.requestBodyTruncated"
@@ -293,7 +302,7 @@
                     </el-button>
                   </div>
                   <div class="pane-scroll">
-                    <pre v-if="reqTab === 'overview'" class="code-block">{{ overviewRequest }}</pre>
+                    <pre v-if="reqTab === 'overview'" class="code-block"><SearchMarkedText :text="overviewRequest" :range="searchPosition.range" /></pre>
                     <el-table
                       v-else-if="reqTab === 'params'"
                       :data="reqParams"
@@ -308,13 +317,14 @@
                       <el-table-column prop="value" label="值" min-width="120" show-overflow-tooltip />
                     </el-table>
                     <pre v-else-if="reqRawLoading" class="code-block">加载中…</pre>
-                    <pre v-else class="code-block">{{ reqPaneContent }}</pre>
+                    <pre v-else class="code-block"><SearchMarkedText :text="reqPaneContent" :range="searchPosition.range" /></pre>
                   </div>
                 </template>
               </template>
 
               <template v-else-if="sideTab === 'res'">
                 <HttpBodyReader v-if="resTab === 'body'" :text="resBodySource" v-model:mode="resViewMode"
+                  :search-range="searchPosition.range"
                   :key="selected.id" :dormant="detailDormant"
                   :hex="resHexFlow?.hex || ''" :loading="detailLoading || resHexLoading || resBodyLoading"
                   :note="resHexFlow?.note || ''" :truncated="!!selected?.responseBodyTruncated"
@@ -365,7 +375,7 @@
                   </div>
                   <div class="pane-scroll">
                     <pre v-if="resRawLoading" class="code-block">加载中…</pre>
-                    <pre v-else class="code-block">{{ resPaneContent }}</pre>
+                    <pre v-else class="code-block"><SearchMarkedText :text="resPaneContent" :range="searchPosition.range" /></pre>
                   </div>
                 </template>
               </template>
@@ -411,11 +421,11 @@
                       正文已截断，仅保留部分内容
                     </div>
                     <div v-if="wsViewMode === 'hex'" class="hex-flow">
-                      <span v-if="selectedWsHexDisplay" class="hex-flow-text">{{ selectedWsHexDisplay }}</span>
+                      <span v-if="selectedWsHexDisplay" class="hex-flow-text"><SearchMarkedText :text="selectedWsHexDisplay" :range="searchPosition.range" /></span>
                       <div v-else-if="wsHexLoading" class="hex-flow-note">加载中…</div>
                       <div v-else class="hex-flow-note">无 Hex 数据</div>
                     </div>
-                    <pre v-else class="code-block">{{ selectedWsText || (selectedWsFrame ? '' : '选择一条消息') }}</pre>
+                    <pre v-else class="code-block"><SearchMarkedText :text="selectedWsText || (selectedWsFrame ? '' : '选择一条消息')" :range="searchPosition.range" /></pre>
                   </div>
                 </div>
                 <div class="body-view-mode">
@@ -446,12 +456,14 @@ import { historyHost, historyLoading } from '@/composables/useSniffSessions';
 import { useCaptureProxy } from '@/composables/useCaptureProxy';
 import { useSniffCompare } from '@/composables/sniff/useSniffCompare';
 import SniffCompareDialog from './SniffCompareDialog.vue';
+import { useSniffSearchNavigation } from '@/composables/sniff/useSniffSearchNavigation';
 import HistoryControls from '../HistoryControls.vue';
 import DetailRows from './DetailRows.vue';
 import HttpDissectSidePanel from './HttpDissectSidePanel.vue';
 import SniffWaterfall from './SniffWaterfall.vue';
 import SniffRuleTrace from './SniffRuleTrace.vue';
 import HttpBodyReader from './HttpBodyReader.vue';
+import SearchMarkedText from './SearchMarkedText.vue';
 import ContextMenu from '../ContextMenu.vue';
 import EmptyState from '@/components/ui/EmptyState.vue'
 import './capture-common.css';
@@ -469,11 +481,13 @@ const emit = defineEmits([
   'update:transparentMode',
   'update:activeFilter',
   'update:searchText',
+  'return-search',
   'navigate',
 ]);
 
 const tableRef = ref(null);
 const mainRef = ref(null);
+const historyControls = ref(null);
 const contextMenuRef = ref(null);
 const { compareMode, baseline, compareTarget, comparison, pickComparison, swapBaseline,
   closeComparison, resetBaseline, toggleComparison } = useSniffCompare();
@@ -501,6 +515,17 @@ const boundSearchText = computed({
     else localSearchText.value = v;
   },
 });
+
+const proxy = useCaptureProxy({
+  active: computed(() => props.active),
+  mainRef,
+  tableRef,
+  activeFilter: boundActiveFilter,
+  searchText: boundSearchText,
+  onNavigate: (componentName) => emit('navigate', componentName),
+});
+const { searchTarget, searchPosition, openSearchMatch, returnToSearch, dismissSearch } =
+  useSniffSearchNavigation(proxy, { activeFilter: boundActiveFilter, searchText: boundSearchText, mainRef, historyControls });
 
 const {
   isRunning,
@@ -628,14 +653,7 @@ const {
   stopAutoRefresh,
   onResizeEnd,
   refreshProxyStatus,
-} = useCaptureProxy({
-  active: computed(() => props.active),
-  mainRef,
-  tableRef,
-  activeFilter: boundActiveFilter,
-  searchText: boundSearchText,
-  onNavigate: (componentName) => emit('navigate', componentName),
-});
+} = proxy;
 
 const reqSubTabs = computed(() => [
   { value: 'overview', label: '总览' },
@@ -849,7 +867,10 @@ function getTableColumns(width) {
 }
 
 const proxyRowEventHandlers = {
-  onClick: rowEventHandlers.onClick,
+  onClick: (params) => {
+    if (!params.event?.target?.closest?.('button')) dismissSearch();
+    rowEventHandlers.onClick(params);
+  },
   onContextmenu: ({ rowData, event }) => {
     if (!event) return;
     event.preventDefault();
@@ -878,8 +899,13 @@ const setAddrDraft = (v) => {
   addrDraft.value = String(v ?? '');
 };
 
-/** 全局搜索结果定位：清掉筛选后选中并滚动到该会话 */
+async function backToSearch() {
+  if (await returnToSearch()) emit('return-search');
+}
+
+/** 其他入口只根据会话 ID 打开，不沿用搜索命中。 */
 async function openSession(id) {
+  dismissSearch();
   boundActiveFilter.value = 'all';
   boundSearchText.value = '';
   await nextTick();
@@ -889,6 +915,7 @@ async function openSession(id) {
 
 defineExpose({
   openSession,
+  openSearchMatch,
   startCapture,
   stopCapture,
   startTransparentCapture,
@@ -999,6 +1026,22 @@ onUnmounted(() => {
 
 .sniff-compare-pick:hover { background: var(--primary-muted-bg-strong); }
 .sniff-compare-pick:disabled { opacity: 0.55; cursor: wait; }
+
+.sniff-search-return {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  padding: 4px 12px;
+  color: var(--secondary-text);
+  font-size: 12px;
+  border-bottom: 1px solid var(--divider-color);
+}
+
+.sniff-search-return [role="status"] {
+  color: var(--status-warning-fg);
+  margin-right: auto;
+}
 
 .diagnose-message-box .el-message-box__message,
 .sniff-start-guide .el-message-box__message {

@@ -188,12 +188,14 @@ export function useSniffList({ searchText, tableRef, activeFilter }) {
   recomputeDisplaySessions();
 
   /** 滚动到指定会话；暂停或防抖期间也立即刷新列表 */
-  const revealSession = async (id) => {
+  const revealSession = async (id, current = () => true) => {
     followTail.value = false;
     await ensureSniffSessionVisible(id);
+    if (!current()) return;
     effectiveSearch.value = String(unref(searchText) || '');
     recomputeDisplaySessions();
     await nextTick();
+    if (!current()) return;
     const index = visibleIndex.get(id);
     if (index >= 0) tableRef.value?.scrollToRow?.(index, 'center');
     return displaySessions.value[index];

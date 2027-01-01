@@ -406,7 +406,7 @@
       @changed="onDissectorsChanged"
     />
 
-    <SniffSearchDialog v-model="sniffSearchOpen" @select="(hit) => proxyApi()?.openSession?.(hit.id)" />
+    <SniffSearchDialog v-model="sniffSearchOpen" @select="(hit) => proxyApi()?.openSearchMatch?.(hit)" />
 
     <CaptureProxy
       ref="proxyRef"
@@ -420,6 +420,7 @@
       @update:transparent-mode="onTransparentMode"
       @update:active-filter="httpActiveFilter = $event"
       @update:search-text="httpSearchText = $event"
+      @return-search="sniffSearchOpen = true"
       @navigate="$emit('navigate', $event)"
     />
     <CaptureNic

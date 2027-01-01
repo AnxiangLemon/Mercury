@@ -5,7 +5,7 @@
     width="860px"
     class="workbench-dialog sniff-search-dialog"
     append-to-body
-    @opened="inputRef?.focus()"
+    @opened="focusSearch"
     @closed="cancel"
   >
     <div class="search-form">
@@ -29,18 +29,20 @@
     </div>
     <p class="search-status sniff-hint" role="status">{{ status }}</p>
     <div class="search-results">
-      <button v-for="hit in hits" :key="hit.id" type="button" class="search-hit" @click="pick(hit)">
-        <span class="hit-head">
+      <div v-for="hit in hits" :key="hit.id" class="search-hit">
+        <button type="button" class="hit-head" @click="pick(hit, hit.matches[0], $event)">
           <span class="hit-seq">#{{ hit.seq }}</span>
           <span class="hit-method">{{ hit.method }}</span>
           <span class="hit-seq">{{ hit.statusCode || '-' }}</span>
           <span class="hit-url" :title="hit.url">{{ hit.url }}</span>
-        </span>
-        <span v-for="(match, index) in hit.matches" :key="index" class="hit-match">
+        </button>
+        <button v-for="(match, index) in hit.matches" :key="index" type="button" class="hit-match"
+          :data-scope="match.scope" :title="`定位到${scopeLabel(match)}，字节偏移 ${match.offset}`"
+          @click="pick(hit, match, $event)">
           <span class="hit-scope">{{ scopeLabel(match) }}</span>
           <span class="hit-text">{{ match.before }}<mark>{{ match.match }}</mark>{{ match.after }}</span>
-        </span>
-      </button>
+        </button>
+      </div>
     </div>
   </el-dialog>
 </template>
@@ -71,6 +73,14 @@ const busy = ref(false)
 const hits = ref([])
 const status = ref('包含已存到磁盘的大正文')
 let token = 0
+let resultMode = 'text'
+let previousButton
+
+function focusSearch() {
+  if (previousButton?.isConnected) previousButton.focus()
+  else inputRef.value?.focus()
+  previousButton = null
+}
 
 const scopeLabel = (match) => {
   const label = SCOPES.find((scope) => scope.value === match.scope)?.label
@@ -84,11 +94,12 @@ async function search() {
     return
   }
   const current = ++token
+  resultMode = mode.value
   busy.value = true
   hits.value = []
   status.value = '搜索中…'
   try {
-    const result = await GoApp.SearchSniffSessions({ query: query.value, mode: mode.value, caseSensitive: caseSensitive.value, scopes: scopes.value, limit: 500 })
+    const result = await GoApp.SearchSniffSessions({ query: query.value, mode: resultMode, caseSensitive: caseSensitive.value, scopes: scopes.value, limit: 500 })
     if (current !== token) return
     hits.value = result.hits || []
     status.value = `命中 ${hits.value.length} 条，共扫描 ${result.scanned} 条`
@@ -109,9 +120,11 @@ function cancel() {
   void GoApp.CancelSniffSearch()
 }
 
-function pick(hit) {
+function pick(hit, match, event) {
+  if (!match) return
+  previousButton = event.currentTarget
   open.value = false
-  emit('select', hit)
+  emit('select', { id: hit.id, seq: hit.seq, mode: resultMode, match, label: scopeLabel(match) })
 }
 </script>
 
@@ -122,12 +135,12 @@ function pick(hit) {
 .search-scopes { display: flex; flex-wrap: wrap; }
 .search-status { padding: 10px 0 6px; }
 .search-results { height: min(440px, 50vh); overflow: auto; border-top: 1px solid var(--divider-color); }
-.search-hit { width: 100%; display: flex; flex-direction: column; gap: 3px; padding: 8px 6px; border: 0; border-bottom: 1px solid var(--divider-color); background: none; color: var(--text-color); font-size: 12px; text-align: left; cursor: pointer; content-visibility: auto; contain-intrinsic-size: auto 52px; }
-.search-hit:hover, .search-hit:focus-visible { background: var(--tree-hover); }
-.hit-head, .hit-match { display: flex; gap: 8px; min-width: 0; }
+.search-hit { padding: 5px 0; border-bottom: 1px solid var(--divider-color); content-visibility: auto; contain-intrinsic-size: auto 52px; }
+.hit-head, .hit-match { display: flex; width: 100%; gap: 8px; min-width: 0; padding: 3px 6px; border: 0; background: none; color: var(--text-color); font-size: 12px; text-align: left; cursor: pointer; }
+.hit-head:hover, .hit-match:hover, .hit-head:focus-visible, .hit-match:focus-visible { background: var(--tree-hover); }
 .hit-seq, .hit-scope { flex-shrink: 0; color: var(--secondary-text); }
 .hit-method { flex-shrink: 0; font-weight: 600; }
-.hit-scope { width: 52px; }
+.hit-scope { min-width: 52px; }
 .hit-url, .hit-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hit-text { font-family: var(--font-mono); white-space: pre; }
 .hit-text mark { background: var(--status-warning-bg); color: var(--status-warning-fg); }

@@ -5,6 +5,8 @@ import { highlightJson } from '@/utils/jsonEditor'
 import { buildBodyModel, isTruncatedBody, visibleBodyLines } from '@/utils/httpBodyModel'
 import { copyText } from '@/utils/cryptUtils'
 import { formatBytes } from '@/utils/sniff'
+import { bodySearchRanges } from '@/utils/sniffSearch'
+import SearchMarkedText from './SearchMarkedText.vue'
 
 const props = defineProps({
   text: { type: String, default: '' },
@@ -17,6 +19,7 @@ const props = defineProps({
   /** 当前 text 只是预览，剩余已保留的字节需要按需加载 */
   preview: Boolean,
   bodySize: { type: Number, default: 0 },
+  searchRange: { type: Object, default: null },
 })
 const emit = defineEmits(['update:mode', 'load'])
 const AUTO_FORMAT_LIMIT = 256 * 1024
@@ -88,7 +91,7 @@ watch([() => props.text, () => props.preview, () => props.dormant], ([text, prev
     savedPosition ??= { top: scrollRef.value?.scrollTop || 0, left: scrollRef.value?.scrollLeft || 0 }
   } else if (!savedPosition) {
     query.value = ''
-    presentation.value = !preview && !captureTruncated.value && text.length <= AUTO_FORMAT_LIMIT && /^\s*[\[{]/.test(text) ? 'formatted' : 'raw'
+    presentation.value = !props.searchRange && !preview && !captureTruncated.value && text.length <= AUTO_FORMAT_LIMIT && /^\s*[\[{]/.test(text) ? 'formatted' : 'raw'
   }
   processBody()
 }, { immediate: true })
@@ -96,6 +99,10 @@ watch(() => props.truncated, truncated => {
   if (truncated && presentation.value !== 'raw') presentation.value = 'raw'
 })
 watch(presentation, processBody)
+watch([() => props.searchRange?.start, () => props.searchRange?.end], () => {
+  if (props.searchRange) presentation.value = 'raw'
+})
+const highlighted = computed(() => bodySearchRanges(props.text, presentation.value === 'raw' ? props.searchRange : null))
 const visible = computed(() => visibleBodyLines(model.value.lines, collapsed.value))
 const matches = computed(() => {
   const term = query.value.toLocaleLowerCase()
@@ -280,7 +287,7 @@ onUnmounted(stopWorker)
       <div v-if="model.error && mode === 'text'" class="body-reader-notice">{{ model.error }}</div>
       <div ref="scrollRef" class="body-reader-scroll" :class="{ 'is-wrap': wrap }">
         <template v-if="mode === 'hex'">
-          <pre v-if="hex" class="body-hex-text">{{ hex }}</pre>
+          <pre v-if="hex" class="body-hex-text"><SearchMarkedText :text="hex" :range="searchRange" /></pre>
           <div v-else class="body-reader-notice">{{ loading ? '加载中…' : '无 Hex 数据' }}</div>
           <div v-if="note" class="body-reader-notice">{{ note }}</div>
         </template>
@@ -293,6 +300,7 @@ onUnmounted(stopWorker)
             <span v-else class="body-fold-space" />
             <!-- highlightJson escapes all captured content before adding fixed span tags. -->
             <code v-if="model.json" v-html="highlightJson(line.text).trimEnd()" />
+            <code v-else-if="highlighted.has(line.number)"><SearchMarkedText :text="line.text" :range="highlighted.get(line.number)" /></code>
             <code v-else>{{ line.text }}</code>
             <span v-if="collapsed.has(line.number - 1)" class="body-fold-summary">… {{ line.end - line.number }} 行</span>
           </div>

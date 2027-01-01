@@ -1,0 +1,214 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { loadModule } from './load-module.mjs'
+
+const ui = await loadModule([
+  'composables/useCaptureProxy.js', 'composables/useSniffSessions.js',
+  'composables/sniff/useSniffSearchNavigation.js', 'utils/sniffSearch.js', 'desktop/api.js',
+], {
+  'composables/sniff/useSniffProxyControl.js': "import {ref} from 'vue'; export const useSniffProxyControl = () => ({isRunning:ref(false)})",
+  'composables/sniff/useSniffSideResize.js': 'export const useSniffSideResize = () => ({ initSideDetailWidth() {} })',
+  'composables/sniff/useSniffActions.js': 'export const useSniffActions = () => ({})',
+  'utils/notification.js': 'export const toastError = message => { throw Error(message) }',
+  'desktop/api.js': [
+    "export {ref, effectScope, nextTick} from 'vue'",
+    'export const mock = {}',
+    'export const GetCapturePage = (...args) => mock.page(...args)',
+    'export const GetCaptureSummary = id => mock.summary(id)',
+    'export const GetCaptureDetail = id => mock.detail(id)',
+    'export const GetCaptureWsPage = (...args) => mock.ws(...args)',
+    'export const GetCapturePartChunk = (...args) => mock.part(...args)',
+    'export const StartHTTPDissect = async () => {}',
+  ].join('\n'),
+})
+
+const { mock, ref, searchRange, bodySearchRanges } = ui
+const bytes = text => Buffer.byteLength(text)
+const settle = () => new Promise(resolve => setImmediate(resolve))
+const match = (scope, prefix, match) => ({ scope, offset: bytes(prefix), match })
+const hit = (id, ...args) => ({ id, match: match(...args), mode: 'text' })
+const row = (id, seq = 1, protocol = 'HTTP') => ({
+  id, seq, protocol, method: 'POST', url: 'https://a.test/目录/定位', host: 'a.test', statusCode: 200,
+})
+const chunk = data => ({ data, byteOffset: bytes(data), total: bytes(data), eof: true })
+
+async function setup(t, rows = [row('a')], host = '') {
+  globalThis.requestAnimationFrame = cb => cb()
+  ui.clearSniffSessions()
+  const reads = []
+  mock.page = () => ({ items: rows, revision: 1, hasMore: false })
+  mock.summary = id => row(id)
+  mock.detail = id => rows.find(r => r.id === id)
+  mock.part = (_id, part) => { reads.push(part); return chunk('') }
+  await ui.loadSniffSessionsFromBackend({ host })
+  const scope = ui.effectScope()
+  t.after(() => { scope.stop(); ui.clearSniffSessions(); delete globalThis.requestAnimationFrame })
+  const opts = { activeFilter: ref('error'), searchText: ref('原筛选'), mainRef: ref(null), historyControls: ref({ host }) }
+  const proxy = scope.run(() => ui.useCaptureProxy(opts))
+  const nav = scope.run(() => ui.useSniffSearchNavigation(proxy, opts))
+  return { ...opts, ...proxy, ...nav, reads }
+}
+
+test('字节偏移精确区分重复命中、代理对和 HTML 字面量，旧偏移或不同文本不猜测', () => {
+  const prefix = '定位🙂é'
+  const text = prefix + '定位<em>'
+  assert.deepEqual(searchRange(text, match('reqBody', prefix, '定位<em>'), 'regex'), { start: 5, end: 11 })
+  assert.equal(searchRange(text, { match: '定位', offset: 1 }), null)
+  assert.equal(searchRange(text, { match: '定位', offset: bytes(prefix) + 1 }), null)
+  assert.equal(searchRange(text, { match: '定位' }), null)
+  assert.equal(searchRange(text, match('reqBody', prefix, '其他')), null)
+  assert.deepEqual(searchRange(text, { match: '9f99', offset: 7 }, 'hex'), { start: 2, end: 4 })
+  assert.equal(searchRange(text, { match: '9f98', offset: 7 }, 'hex'), null)
+})
+
+test('原始页仅映射头部字节偏移，支持跨行命中，忽略请求行和正文中的重复文本', () => {
+  const raw = 'GET /定位 HTTP/1.1\r\nA: 中文\r\nB: 定位\r\nC: X\r\n\r\n定位'
+  const range = searchRange(raw, match('reqHeader', 'A: 中文\nB: ', '定位\nC'))
+  assert.equal(raw.slice(range.start, range.end), '定位\r\nC')
+  assert.equal(searchRange(raw, match('reqHeader', 'A: 中文\nB: 定位\nC: X\n\n', '定位')), null)
+  const lf = 'HTTP/1.1 200 OK\nA: 中文\nB: 定位\n\n'
+  const second = searchRange(lf, match('respHeader', 'A: 中文\nB: ', '定位'))
+  assert.equal(lf.slice(second.start, second.end), '定位')
+})
+
+test('正文按照原始换行分配标记，WS Hex 跨显示折行精确选中字节', () => {
+  const text = '前缀\r\n1定位\r\n123\n456'
+  const range = searchRange(text, match('respBody', '前缀\r\n1', '定位\r\n12'))
+  assert.deepEqual([...bodySearchRanges(text, range)], [
+    [2, { start: 1, end: 3, continuation: false }],
+    [3, { start: 0, end: 2, continuation: true }],
+  ])
+  assert.deepEqual([...bodySearchRanges(text, { start: 3, end: 4 })], [
+    [1, { start: 2, end: 2, continuation: false }],
+  ])
+  assert.deepEqual([...bodySearchRanges(text, { start: 4, end: 4 })], [
+    [2, { start: 0, end: 0, continuation: false }],
+  ])
+  const hex = '00'.repeat(31) + 'ab\ncdef'
+  assert.deepEqual(searchRange(hex, { scope: 'ws', offset: 31, match: 'ABCD' }, 'hex', 'hex'), { start: 62, end: 67 })
+  assert.deepEqual(searchRange(hex, { scope: 'ws', offset: 32, match: 'cd' }, 'hex', 'hex'), { start: 65, end: 67 })
+})
+
+test('定位 URL 或响应头后可恢复筛选、输入、跟尾和历史域名，不更改暂停状态', async t => {
+  const p = await setup(t, [row('a')], 'a.test')
+  p.historyControls.value.host = '未提交'
+  p.togglePause()
+  mock.page = (_before, _size, host) => ({ items: [row(host ? 'a' : 'b')], hasMore: false, revision: 2 })
+  const raw = 'HTTP/1.1 200 OK\r\nX-A: 定位\r\n\r\n'
+  mock.detail = id => ({ ...row(id), responseRaw: raw })
+  await p.openSearchMatch(hit('b', 'url', 'https://a.test/目录/', '定位'))
+  assert.equal(ui.historyHost.value, '')
+  p.historyControls.value.host = ''
+  assert.equal(p.reqTab.value, 'overview')
+  const { start, end } = p.searchPosition.value.range
+  assert.equal(p.overviewRequest.value.slice(start, end), '定位')
+  await p.openSearchMatch(hit('b', 'respHeader', 'X-A: ', '定位'))
+  await settle()
+  assert.equal(p.sideTab.value, 'res')
+  assert.equal(p.resTab.value, 'raw')
+  assert.equal(p.searchPosition.value.range.start, raw.indexOf('定位'))
+  assert.equal(p.followTail.value, false)
+  assert.ok(await p.returnToSearch())
+  assert.equal(p.activeFilter.value, 'error')
+  assert.equal(p.searchText.value, '原筛选')
+  assert.equal(p.followTail.value, true)
+  assert.equal(p.paused.value, true)
+  assert.equal(ui.historyHost.value, 'a.test')
+  assert.equal(p.historyControls.value.host, '未提交')
+  assert.equal(p.searchTarget.value, null)
+})
+
+test('预览内命中无需额外读取，超出预览才按需加载截断正文，旧记录内容不同则提示', async t => {
+  const p = await setup(t)
+  const prefix = '首行\n' + '😺'.repeat(70_000)
+  mock.detail = id => ({ ...row(id), requestBody: '首行\n', requestBodyLazy: true, requestBodyTruncated: true })
+  mock.part = (_id, part) => { p.reads.push(part); return chunk(prefix + '定位') }
+  await p.openSearchMatch(hit('a', 'reqBody', '', '首行'))
+  assert.equal(p.reqTab.value, 'body')
+  assert.equal(p.reqViewMode.value, 'text')
+  assert.equal(p.searchPosition.value.range.start, 0)
+  assert.deepEqual(p.reads, [])
+  await p.openSearchMatch(hit('a', 'reqBody', prefix, '定位'))
+  assert.deepEqual(p.reads, ['req-body'])
+  assert.equal(p.reqBodyPreview.value, false)
+  assert.equal(p.searchPosition.value.range.start, prefix.length)
+  await p.openSearchMatch(hit('a', 'reqBody', prefix, '已过期'))
+  assert.equal(p.searchPosition.value.range, undefined)
+  assert.match(p.searchPosition.value.message, /变更/)
+})
+
+test('二进制响应体按字节定位，支持文本查询和 Hex 查询', async t => {
+  const p = await setup(t)
+  mock.detail = id => ({ ...row(id), responseBodyBinary: true, responseBodyLazy: true })
+  mock.part = (_id, part) => { p.reads.push(part); return chunk('ff0041') }
+  await p.openSearchMatch({ id: 'a', mode: 'hex', match: { scope: 'respBody', offset: 1, match: '0041' } })
+  await settle()
+  assert.equal(p.resTab.value, 'body')
+  assert.equal(p.resViewMode.value, 'hex')
+  assert.deepEqual(p.reads, ['resp-hex'])
+  assert.deepEqual(p.searchPosition.value.range, { start: 2, end: 6 })
+  await p.openSearchMatch({ id: 'a', mode: 'text', match: { scope: 'respBody', offset: 2, match: 'A' } })
+  assert.deepEqual(p.searchPosition.value.range, { start: 4, end: 6 })
+})
+
+test('SSE 结果定位响应体，不停留在默认事件页，不把正文搜索应用到原始页', async t => {
+  const p = await setup(t, [row('a', 1, 'SSE')])
+  const prefix = 'event: note\ndata: '
+  const responseBody = prefix + '定位\n\n'
+  mock.detail = id => ({ ...row(id, 1, 'SSE'), responseBody, responseSize: bytes(responseBody) })
+  mock.part = () => chunk(responseBody)
+  await p.openSearchMatch(hit('a', 'respBody', prefix, '定位'))
+  await settle()
+  assert.equal(p.sideTab.value, 'res')
+  assert.equal(p.resTab.value, 'body')
+  assert.equal(p.searchPosition.value.range.start, prefix.length)
+  p.resTab.value = 'raw'
+  assert.equal(p.searchPosition.value.range, undefined)
+})
+
+test('WS 根据稳定帧号定位，滚动淘汰后不误选其他帧，兼容省略零帧号的结果', async t => {
+  const p = await setup(t, [row('a', 1, 'WebSocket')])
+  let frames = [87, 92, 95].map(index => ({ index, text: '🙂定位' }))
+  mock.ws = () => ({ firstIndex: frames[0].index, lastIndex: frames.at(-1).index, frames })
+  const result = hit('a', 'ws', '🙂', '定位')
+  await p.openSearchMatch({ ...result, match: { ...result.match, index: 92 } })
+  assert.equal(p.sideTab.value, 'messages')
+  assert.equal(p.selectedWsIndex.value, 1)
+  assert.equal(p.searchPosition.value.range.start, 2)
+  p.selected.value = { ...p.selected.value, wsMessages: frames.slice(2) }
+  await ui.nextTick()
+  assert.equal(p.selectedWsIndex.value, -1)
+  assert.match(p.searchPosition.value.message, /淘汰/)
+  frames = [{ index: 0, text: '🙂定位' }, ...frames]
+  await p.openSearchMatch(result)
+  assert.equal(p.selectedWsIndex.value, 0)
+  assert.equal(p.searchPosition.value.range.start, 2)
+})
+
+test('快速选择后忽略过期详情，应对搜索结果已不存在，返回后在途查询不能覆盖当前列表', async t => {
+  const p = await setup(t, [row('a'), row('b', 2)])
+  const late = Promise.withResolvers()
+  mock.detail = id => id === 'a' ? late.promise : { ...row(id), responseBody: '定位' }
+  const first = p.openSearchMatch(hit('a', 'reqHeader', '', '定位'))
+  await settle()
+  await p.openSearchMatch(hit('b', 'respBody', '', '定位'))
+  late.resolve(row('a'))
+  await first
+  assert.equal(p.selected.value.id, 'b')
+  assert.equal(p.sideTab.value, 'res')
+  assert.equal(p.resTab.value, 'body')
+  assert.equal(p.searchPosition.value.range.start, 0)
+  mock.summary = () => { throw Error('已删除') }
+  await p.openSearchMatch(hit('missing', 'url', '', 'https'))
+  assert.match(p.searchPosition.value.message, /失败|清理/)
+  const summary = Promise.withResolvers()
+  mock.summary = () => summary.promise
+  const opening = p.openSearchMatch(hit('slow', 'url', '', 'https'))
+  await settle()
+  await p.returnToSearch()
+  summary.resolve(row('slow', 3))
+  await opening
+  assert.notEqual(p.selected.value?.id, 'slow')
+  assert.equal(p.followTail.value, true)
+  assert.equal(p.searchTarget.value, null)
+})
