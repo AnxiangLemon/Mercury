@@ -636,6 +636,16 @@ async fn sse_measures_received_events_across_progress_and_completion() {
             .get_part_chunk(&id, "resp-body", 0, 0, 1024)
             .unwrap();
         assert_eq!(prefix.data, first);
+        assert_eq!(prefix.total, first.len() as i64);
+        assert!(prefix.eof && prefix.byte_offset == prefix.total);
+        let store = &f.service.proxy.store;
+        let (raw, total) = store.read_body_bytes(&id, true, 0, 1024).unwrap();
+        assert_eq!(raw.len(), first.len() + 1);
+        assert_eq!(raw, bytes);
+        assert_eq!(total, bytes.len() as u64);
+        let hex = store.get_part_chunk(&id, "resp-hex", 0, 0, 1024).unwrap();
+        assert_eq!(hex.data, hex::encode(&bytes));
+        assert!(hex.eof && hex.total == bytes.len() as i64);
         let live = prefix.sse_stats.unwrap();
         assert_eq!(live.heartbeat_count, 1);
         assert_eq!(live.event_count, 1);
@@ -643,6 +653,8 @@ async fn sse_measures_received_events_across_progress_and_completion() {
         assert!(live.first_byte_ms.unwrap() >= live.headers_ms);
         assert!(live.first_event_ms >= live.first_byte_ms);
         let streaming = f.service.proxy.get_detail(&id).unwrap();
+        assert_eq!(streaming.response_body, first);
+        assert_eq!(streaming.response_body_hex, hex.data);
         let progress = streaming.timings.unwrap();
         assert_eq!(progress.first_body, live.first_byte_ms.map(|ms| ms as i64));
         assert_eq!(
@@ -666,6 +678,8 @@ async fn sse_measures_received_events_across_progress_and_completion() {
             .get_part_chunk(&id, "resp-body", 0, prefix.byte_offset, 1024)
             .unwrap();
         assert_eq!(tail.data, end);
+        assert!(tail.eof && tail.total == bytes.len() as i64);
+        assert_eq!(store.read_body_bytes(&id, true, 0, 1024).unwrap().0, bytes);
         let detail = f.service.proxy.get_detail(&id).unwrap();
         assert!(!detail.streaming);
         assert!(detail.error.is_empty() && !detail.response_body_truncated);

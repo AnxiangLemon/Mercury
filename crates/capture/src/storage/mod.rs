@@ -777,13 +777,6 @@ impl CaptureStore {
         if let Some(body) = preview
             && req.resp_body_file.is_none()
         {
-            // A snapshot ending inside a code point must not turn the entire
-            // text chunk into Latin-1. The wire byte count remains unchanged.
-            let body = if stats.is_some_and(|s| !s.encoded) {
-                complete_sse_prefix(body)
-            } else {
-                body
-            };
             let prefix = req.resp_body_raw.len();
             let delta = body.get(prefix..)?;
             if !delta.is_empty() {
@@ -791,7 +784,17 @@ impl CaptureStore {
                 if self.fits_budget(old, body_cost) {
                     req.resp_body_raw.extend_from_slice(delta);
                     if prefix < BODY_PREVIEW_LIMIT {
-                        req.response_body = encode_body_preview(body);
+                        // The raw sample, hex view and quota include every byte.
+                        // Only text waits for a complete trailing code point.
+                        let preview = if stats
+                            .or(req.sse_stats.as_deref())
+                            .is_some_and(|s| !s.encoded)
+                        {
+                            complete_sse_prefix(&body[..body.len().min(BODY_PREVIEW_LIMIT)])
+                        } else {
+                            body
+                        };
+                        req.response_body = encode_body_preview(preview);
                     }
                     req.response_body_lazy = body.len() > BODY_PREVIEW_LIMIT;
                     retained = body_cost;
@@ -989,8 +992,9 @@ impl CaptureStore {
             cp.request_body_binary = is_binary_body(&cp.req_body_raw);
         }
         if cp.response_body.is_empty() && !cp.resp_body_raw.is_empty() {
-            cp.response_body = encode_body_preview(&cp.resp_body_raw);
-            cp.response_body_binary = is_binary_body(&cp.resp_body_raw);
+            let bytes = live_sse_text(&cp).unwrap_or(&cp.resp_body_raw);
+            (cp.response_body, cp.response_body_binary) =
+                (encode_body_preview(bytes), is_binary_body(bytes));
         }
 
         if req_len > DETAIL_INLINE_BODY_LIMIT || cp.req_body_file.is_some() {
@@ -1173,7 +1177,14 @@ impl CaptureStore {
                 } else {
                     req.request_body_binary
                 };
-                let (mut chunk, total) = self.read_body_range(req, is_resp, offset_u64, limit)?;
+                let (mut chunk, mut total) =
+                    self.read_body_range(req, is_resp, offset_u64, limit)?;
+                if is_resp && let Some(text) = live_sse_text(req) {
+                    // EOF describes the readable text snapshot. Keep the cursor
+                    // before the incomplete character until its next bytes arrive.
+                    total = text.len() as u64;
+                    chunk.truncate(total.saturating_sub(offset_u64) as usize);
+                }
                 let has_more = offset_u64 + (chunk.len() as u64) < total;
                 if !binary && has_more {
                     trim_incomplete_utf8(&mut chunk);
@@ -2121,6 +2132,14 @@ fn http_proto_label(http_version: &str) -> &'static str {
     }
 }
 
+fn live_sse_text(req: &CaptureRequest) -> Option<&[u8]> {
+    (req.streaming
+        && req.resp_body_file.is_none()
+        && !req.resp_body_raw.is_empty()
+        && req.sse_stats.as_deref().is_some_and(|s| !s.encoded))
+    .then(|| complete_sse_prefix(&req.resp_body_raw))
+}
+
 fn complete_sse_prefix(bytes: &[u8]) -> &[u8] {
     let tail = &bytes[bytes.len().saturating_sub(4)..];
     if let Some(start) = tail.iter().rposition(|b| b & 0xc0 != 0x80)
@@ -2732,6 +2751,68 @@ mod tests {
             body
         );
         assert_eq!(store.store_bytes(), MAX_CAPTURE_STORE_BYTES);
+    }
+
+    #[test]
+    fn sse_live_utf8_cursor_waits_without_dropping_raw_bytes_or_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let mut req = request("sse", 0);
+        req.protocol = "SSE".into();
+        req.streaming = true;
+        store.upsert(req).unwrap();
+        let stats = crate::types::SseStats::default();
+        let publish = |sample: &[u8]| {
+            store
+                .update_stream_progress("sse", 1, sample.len(), false, Some(sample), Some(&stats))
+                .unwrap();
+        };
+        let text = |offset| {
+            store
+                .get_part_chunk("sse", "resp-body", 0, offset, 1024)
+                .unwrap()
+        };
+
+        let mut body = "\u{feff}data: ".as_bytes().to_vec();
+        publish(&body[..1]);
+        let detail = store.get_detail("sse").unwrap();
+        assert!(detail.response_body.is_empty() && !detail.response_body_binary);
+        assert_eq!(detail.response_body_hex, "ef");
+        let empty = text(0);
+        assert!(empty.eof && empty.total == 0 && empty.byte_offset == 0);
+
+        body.resize(300, b'a');
+        let cursor = body.len() as i64;
+        body.extend_from_slice("你".as_bytes());
+        for n in 301..=302 {
+            publish(&body[..n]);
+            assert_eq!(store.store_bytes(), n as i64);
+            assert_eq!(
+                store.read_body_bytes("sse", true, 0, 1024).unwrap().0,
+                body[..n]
+            );
+            let prefix = text(0);
+            assert_eq!(prefix.data.as_bytes(), &body[..300]);
+            assert!(prefix.eof && prefix.total == cursor && prefix.byte_offset == cursor);
+            let next = text(cursor);
+            assert!(next.data.is_empty() && next.eof && next.byte_offset == cursor);
+        }
+        publish(&body);
+        let resumed = text(cursor);
+        assert_eq!(resumed.data, "你");
+        assert!(resumed.eof && resumed.byte_offset == body.len() as i64);
+
+        body.resize(BODY_PREVIEW_LIMIT - 1, b'b');
+        body.extend_from_slice("好\n\n".as_bytes());
+        publish(&body);
+        let detail = store.get_detail("sse").unwrap();
+        assert!(detail.response_body_lazy);
+        assert_eq!(
+            detail.response_body.as_bytes(),
+            &body[..BODY_PREVIEW_LIMIT - 1]
+        );
+        assert_eq!(text(BODY_PREVIEW_LIMIT as i64 - 1).data, "好\n\n");
+        assert_eq!(store.store_bytes(), body.len() as i64);
     }
 
     #[test]
