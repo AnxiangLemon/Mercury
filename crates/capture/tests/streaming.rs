@@ -397,6 +397,10 @@ async fn switching_off_body_persistence_during_sse_preserves_the_live_upload_and
         let id = f.service.proxy.get_captures().pop().unwrap().id;
         let store = &f.service.proxy.store;
         assert!(store.get_raw_session(&id).unwrap().req_body_file.is_some());
+        let trace = json!(store.get_detail(&id).unwrap())["ruleTrace"].clone();
+        assert_eq!(trace["request"]["rows"][0]["result"], "notApplicable");
+        assert_eq!(trace["response"]["rows"][0]["result"], "matched");
+        assert_eq!(trace["response"]["rows"][1]["result"], "missed");
         f.service
             .dispatch("SetSniffPersistBodies", &[json!(false)])
             .await
@@ -409,14 +413,16 @@ async fn switching_off_body_persistence_during_sse_preserves_the_live_upload_and
         assert_eq!(row.request_size, wire.len());
         assert_eq!(row.req_body_raw, decoded);
         assert_eq!(row.resp_body_raw, b"data: a\n\ndata: b\n\n");
-        id
+        assert_eq!(json!(row)["ruleTrace"], trace);
+        (id, trace)
     };
-    let (_, id) = timeout(LIMIT, async { tokio::join!(backend, consumer) })
+    let (_, (id, trace)) = timeout(LIMIT, async { tokio::join!(backend, consumer) })
         .await
         .unwrap();
     f.service.proxy.stop_and_wait().await.unwrap();
     let reopened = CaptureService::isolated(Context::new(f._dir.path().into()));
     let row = reopened.proxy.store.get_raw_session(&id).unwrap();
+    assert_eq!(json!(row)["ruleTrace"], trace);
     assert!(!row.streaming && row.req_body_raw.is_empty() && row.resp_body_raw.is_empty());
     assert_eq!(row.response_size, 18);
 }
@@ -579,6 +585,7 @@ async fn oversized_decoded_body_preserves_gzip_bytes_including_tail() {
     assert_eq!(saved.response_size, wire.len());
     assert!(saved.response_body_truncated);
     assert!(saved.response_body_decoded);
+    assert_eq!(json!(saved.rule_trace)["response"]["body"], "skipped");
     let (_, bytes) = f
         .service
         .proxy
@@ -672,6 +679,44 @@ async fn idle_sse_publishes_first_event_and_stop_releases_both_connections() {
 }
 
 #[tokio::test]
+async fn disabled_rule_does_not_block_or_report_phantom_measurements() {
+    let f = Fixture::new().await;
+    f.service
+        .proxy
+        .save_settings(SniffSettings {
+            rules_enabled: false,
+            rules: vec![Rule {
+                enabled: true,
+                match_expr: "/disabled".into(),
+                action: "block".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let backend = async {
+        let (mut origin, _) = f.accept().await;
+        origin
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let consumer = f.client().get(f.url("/disabled")).send();
+    let (_, response) = timeout(LIMIT, async { tokio::join!(backend, consumer) })
+        .await
+        .unwrap();
+    assert_eq!(response.unwrap().status(), 204);
+    let row = f.service.proxy.get_captures().pop().unwrap();
+    assert!(json!(row).get("ruleTrace").is_none());
+    let detail = f.service.proxy.get_detail(&row.id).unwrap();
+    assert_eq!(
+        json!(detail.rule_trace),
+        json!({"enabled":false,"ruleCount":1,"upgrade":false})
+    );
+    f.service.proxy.stop_and_wait().await.unwrap();
+}
+
+#[tokio::test]
 async fn local_rule_keeps_large_upload_size_and_bounded_body() {
     let f = Fixture::new().await;
     f.service
@@ -702,6 +747,15 @@ async fn local_rule_keeps_large_upload_size_and_bounded_body() {
     assert_eq!(detail.request_size, size);
     assert!(!detail.request_body_truncated);
     assert!(detail.request_body_lazy);
+    let trace = &json!(detail)["ruleTrace"];
+    assert_eq!(
+        trace["request"]["rows"],
+        json!([
+            {"line":1, "action":"mapLocal", "result":"matched"}
+        ])
+    );
+    assert!(trace["response"].is_null());
+    assert!(!trace.to_string().contains("mock"));
     f.service.proxy.stop_and_wait().await.unwrap();
 }
 
@@ -731,5 +785,11 @@ async fn edited_compressed_request_uses_decoded_body_and_new_length() {
         .await
         .unwrap();
     assert_eq!(resp.unwrap().status(), 204);
+    let row = f.service.proxy.get_captures().pop().unwrap();
+    let trace = &json!(f.service.proxy.store.get_detail(&row.id).unwrap())["ruleTrace"];
+    assert_eq!(trace["request"]["body"], "changed");
+    assert_eq!(trace["response"]["body"], "unchanged");
+    assert!(trace["request"]["elapsedUs"].is_u64());
+    assert!(trace["response"]["elapsedUs"].is_u64());
     f.service.proxy.stop_and_wait().await.unwrap();
 }

@@ -164,6 +164,19 @@ async function checkSniffHistory() {
     url:'https://body.example.invalid/preview',scheme:'https',protocol:'HTTPS',httpVersion:'HTTP1',
     statusCode:200,duration:51,contentType:'text/plain',requestSize:1200,responseSize:3,totalSize:1203,
     timings:{...timings,tcp:1,reused:false,upstreamVersion:'HTTP/2',firstBody:40},
+    ruleTrace:{
+      enabled:true,ruleCount:3,
+      request:{elapsedUs:25,visited:3,matched:1,rows:[
+        {line:1,action:'rewrite',result:'matched'},
+        {line:2,action:'block',result:'missed'},
+        {line:3,action:'mapLocal',result:'disabled'},
+      ]},
+      response:{elapsedUs:11,visited:3,matched:0,rows:[
+        {line:1,action:'rewrite',result:'missed'},
+        {line:2,action:'block',result:'notApplicable'},
+        {line:3,action:'mapLocal',result:'disabled'},
+      ]},
+    },
     headers:{'Content-Encoding':'gzip'},requestBodyDecoded:true,requestBodyTruncated:true,
     reqBodyB64:Buffer.alloc(525000, 120).toString('base64'),
     responseHeaders:{'Content-Encoding':'gzip'},responseBodyDecodeFailed:true,respBodyB64:'YWJj',
@@ -224,6 +237,7 @@ async function checkSniffHistory() {
     assert.equal(rows.length,2)
     const entry = rows.find(row=>row.response.status===200)
     assert.deepEqual(entry.timings,timings)
+    assert.ok(!data.includes('ruleTrace'))
     if (redacted) assert.ok(!data.includes(http.host) && !data.includes('/preview'))
     else assert.ok(entry.request._truncated && entry.response.content._decodeFailed)
   }
@@ -238,6 +252,11 @@ async function checkSniffHistory() {
   assert.equal(await timing.locator('[data-phase="connect"]').count(),0)
   assert.match(await timing.locator('[data-phase="ssl"]').innerText(),/1 ms/)
   assert.match(await timing.locator('.timing-markers').innerText(),/36 ms[\s\S]+40 ms/)
+  await tab('规则').click()
+  const trace = view.locator('.rule-trace')
+  await trace.locator('.rule-trace-step[data-result="matched"]').waitFor()
+  assert.equal(await trace.locator('.rule-trace-step').count(),6)
+  assert.match(await trace.locator('.rule-trace-total').innerText(),/36 μs/)
   await tab('请求').click()
   await tab('请求体').click()
   await view.getByRole('button',{name:'加载已保留部分',exact:true}).click()

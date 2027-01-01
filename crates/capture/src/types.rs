@@ -225,6 +225,8 @@ pub struct CaptureRequest {
     pub client_addr: String,
     #[serde(default)]
     pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_trace: Option<crate::rules::trace::RuleTrace>,
     pub request_size: usize,
     pub response_size: usize,
     #[serde(default)]
@@ -318,6 +320,7 @@ impl Default for CaptureRequest {
             server_ip: String::new(),
             client_addr: String::new(),
             app_name: String::new(),
+            rule_trace: None,
             request_size: 0,
             response_size: 0,
             streaming: false,

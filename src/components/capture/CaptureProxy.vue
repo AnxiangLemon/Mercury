@@ -121,6 +121,14 @@
                 事件<span class="side-tab-count">{{ sseEvents.length }}</span>
               </button>
               <button
+                type="button"
+                role="tab"
+                class="sniff-side-tab"
+                :class="{ active: sideTab === 'rules' }"
+                :aria-selected="sideTab === 'rules'"
+                @click="sideTab = 'rules'"
+              >规则</button>
+              <button
                 v-if="showDissectTab"
                 type="button"
                 role="tab"
@@ -152,6 +160,12 @@
               }"
             >
               <SniffWaterfall v-if="sideTab === 'timing'" :session="selected" :loading="detailLoading" />
+              <SniffRuleTrace
+                v-else-if="sideTab === 'rules'"
+                :key="selected.id"
+                :trace="selected.ruleTrace"
+                :loading="detailLoading"
+              />
               <HttpDissectSidePanel
                 v-else-if="sideTab === 'dissect'"
                 :frames="dissectFrames"
@@ -420,6 +434,7 @@ import HistoryControls from '../HistoryControls.vue';
 import DetailRows from './DetailRows.vue';
 import HttpDissectSidePanel from './HttpDissectSidePanel.vue';
 import SniffWaterfall from './SniffWaterfall.vue';
+import SniffRuleTrace from './SniffRuleTrace.vue';
 import HttpBodyReader from './HttpBodyReader.vue';
 import ContextMenu from '../ContextMenu.vue';
 import EmptyState from '@/components/ui/EmptyState.vue'

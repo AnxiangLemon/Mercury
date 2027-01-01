@@ -13,6 +13,7 @@ use crate::cert::{global_cert_manager, init_cert_storage_dir};
 use crate::process::lookup_tcp_client_process;
 use crate::proxy::upstream::{TlsProfiles, UpstreamPool};
 use crate::redir::sni::{ClientHelloInfo, extract_http_host};
+use crate::rules::trace::{BodyResult, Phase, PhaseTrace, RuleTrace};
 use crate::rules::{CompiledEdit, RequestRuleOutcome, edit_body, plan_request, plan_response};
 use crate::settings::{
     ActiveSettings, SniffSettings, compile_settings, load_settings, save_settings, strip_port,
@@ -1332,15 +1333,23 @@ impl CaptureManager {
 
         let settings = self.active_settings();
         let original_req_headers = std::mem::take(req.headers_mut());
+        let mut rule_trace = RuleTrace::new(
+            settings.settings.rules_enabled,
+            settings.rules.len(),
+            is_ws_upgrade,
+        );
         let mut edits = Vec::new();
         let outcome = if settings.settings.rules_enabled && !is_ws_upgrade {
-            plan_request(
-                &settings.rules,
-                &method_str,
-                &mut full_url,
-                &mut req_headers,
-                &mut edits,
-            )
+            rule_trace.measure(Phase::Request, |trace| {
+                plan_request(
+                    &settings.rules,
+                    &method_str,
+                    &mut full_url,
+                    &mut req_headers,
+                    &mut edits,
+                    trace,
+                )
+            })
         } else {
             RequestRuleOutcome::Continue { breakpoint: false }
         };
@@ -1376,12 +1385,15 @@ impl CaptureManager {
             Prepared::Stream(stream) => (Vec::new(), Some(stream)),
         };
         let (mut editable_request, mut request_changed) = if req_bp || !edits.is_empty() {
-            self.editable_body(
-                &req_body_bytes,
-                &original_req_headers,
-                &edits,
-                upload.is_some(),
-            )
+            rule_trace.measure(Phase::Request, |trace| {
+                self.editable_body(
+                    &req_body_bytes,
+                    &original_req_headers,
+                    &edits,
+                    upload.is_some(),
+                    trace.filter(|_| matches!(outcome, RequestRuleOutcome::Continue { .. })),
+                )
+            })
         } else {
             (None, false)
         };
@@ -1440,6 +1452,7 @@ impl CaptureManager {
                     String::new(),
                     peer_addr.to_string(),
                     app_name,
+                    rule_trace,
                 );
                 self.record_capture(cap).await;
                 let mut builder = Response::builder()
@@ -1618,6 +1631,7 @@ impl CaptureManager {
                     String::new(),
                     peer_addr.to_string(),
                     app_name,
+                    rule_trace,
                 );
                 self.record_capture(cap).await;
                 return Response::builder()
@@ -1659,6 +1673,7 @@ impl CaptureManager {
                 server_ip,
                 peer_addr.to_string(),
                 app_name,
+                rule_trace,
             );
             ws_cap.id = session_id.clone();
             ws_cap.timings = timing.map(|t| t.phases(started, ws_cap.duration));
@@ -1690,14 +1705,17 @@ impl CaptureManager {
         let is_sse = resp_ct.to_ascii_lowercase().contains("text/event-stream");
         let mut edits = Vec::new();
         let resp_bp = settings.settings.rules_enabled
-            && plan_response(
-                &settings.rules,
-                &method_str,
-                &full_url,
-                &mut resp_status,
-                &mut resp_headers,
-                &mut edits,
-            );
+            && rule_trace.measure(Phase::Response, |trace| {
+                plan_response(
+                    &settings.rules,
+                    &method_str,
+                    &full_url,
+                    &mut resp_status,
+                    &mut resp_headers,
+                    &mut edits,
+                    trace,
+                )
+            });
         let body = upstream_resp
             .into_body()
             .map_err(std::io::Error::other)
@@ -1747,6 +1765,7 @@ impl CaptureManager {
                     server_ip,
                     peer_addr.to_string(),
                     app_name,
+                    rule_trace,
                 );
                 cap.timings = timing.map(|t| t.phases(started, duration));
                 self.record_capture(cap).await;
@@ -1754,8 +1773,15 @@ impl CaptureManager {
             }
         };
         if !edits.is_empty() || resp_bp {
-            let (mut editable, mut changed) =
-                self.editable_body(&wire, &original_resp_headers, &edits, stream.is_some());
+            let (mut editable, mut changed) = rule_trace.measure(Phase::Response, |trace| {
+                self.editable_body(
+                    &wire,
+                    &original_resp_headers,
+                    &edits,
+                    stream.is_some(),
+                    trace,
+                )
+            });
             if resp_bp {
                 let decision = self
                     .breakpoints
@@ -1822,6 +1848,7 @@ impl CaptureManager {
             server_ip,
             peer_addr.to_string(),
             app_name,
+            rule_trace,
         );
         cap.timings = timing.map(|t| t.phases(started, duration));
         let mut response = if let Some(stream) = stream {
@@ -1849,6 +1876,7 @@ impl CaptureManager {
         original: &HeaderMap,
         edits: &[&CompiledEdit],
         streamed: bool,
+        trace: Option<&mut PhaseTrace>,
     ) -> (Option<Vec<u8>>, bool) {
         if streamed {
             if !edits.is_empty() {
@@ -1866,7 +1894,17 @@ impl CaptureManager {
                     return (None, false);
                 }
             };
-        match edit_body(&original, edits, MAX_STREAM_CAPTURE_BYTES) {
+        let result = edit_body(&original, edits, MAX_STREAM_CAPTURE_BYTES);
+        if let Some(trace) = trace
+            && !edits.is_empty()
+        {
+            trace.body = Some(match &result {
+                Ok(Some(_)) => BodyResult::Changed,
+                Ok(None) => BodyResult::Unchanged,
+                Err(_) => BodyResult::Skipped,
+            });
+        }
+        match result {
             Ok(Some(changed)) => (Some(changed), true),
             Ok(None) => (Some(original), false),
             Err(e) => {
@@ -2058,6 +2096,7 @@ fn build_completed_capture(
     server_ip: String,
     client_addr: String,
     app_name: String,
+    rule_trace: RuleTrace,
 ) -> CaptureRequest {
     let scheme = parsed
         .map(|u| u.scheme().to_owned())
@@ -2123,6 +2162,7 @@ fn build_completed_capture(
         server_ip,
         client_addr,
         app_name,
+        rule_trace: Some(rule_trace),
         request_size: request.wire_size,
         response_size: response.wire_size,
         total_size: request.wire_size.saturating_add(response.wire_size),

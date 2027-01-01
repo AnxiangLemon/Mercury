@@ -126,6 +126,8 @@ struct PersistedSession {
     client_addr: String,
     #[serde(default)]
     app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule_trace: Option<crate::rules::trace::RuleTrace>,
     request_size: usize,
     response_size: usize,
     total_size: usize,
@@ -1782,6 +1784,7 @@ impl CaptureStore {
             server_ip: req.server_ip.clone(),
             client_addr: req.client_addr.clone(),
             app_name: req.app_name.clone(),
+            rule_trace: req.rule_trace.clone(),
             request_size: req.request_size,
             response_size: req.response_size,
             total_size: req.total_size,
@@ -1926,6 +1929,7 @@ impl CaptureStore {
             server_ip: ps.server_ip,
             client_addr: ps.client_addr,
             app_name: ps.app_name,
+            rule_trace: ps.rule_trace,
             request_size: ps.request_size,
             response_size: ps.response_size,
             total_size: ps.total_size,
@@ -2257,6 +2261,13 @@ mod tests {
         assert_eq!(first.req_body_raw, b"a");
         assert_eq!(first.resp_body_raw, b"abc");
         assert!(first.timings.is_none());
+        assert!(first.rule_trace.is_none());
+        let trace = serde_json::json!({
+            "enabled":true, "ruleCount":1, "upgrade":false,
+            "request":{"elapsedUs":0,"matched":1,"visited":1,
+                "rows":[{"line":1,"action":"block","result":"matched"}]}
+        });
+        first.rule_trace = Some(serde_json::from_value(trace.clone()).unwrap());
         assert!(!first.request_body_decoded && !first.response_body_decoded);
         let timings = Some(crate::types::CaptureTimings {
             wait: 10,
@@ -2272,6 +2283,7 @@ mod tests {
         assert_eq!(store.read_snapshot_from_file(&path).unwrap(), (2, false));
         let first = store.get_raw_session("same").unwrap();
         assert_eq!(first.timings, timings);
+        assert_eq!(serde_json::json!(first.rule_trace), trace);
         assert!(first.request_body_decoded && first.response_body_decoded);
         let last = store.get_raw_session("last").unwrap();
         assert_eq!(last.ws_messages[0].content_raw, b"abc");
@@ -2283,6 +2295,7 @@ mod tests {
         let first = store.get_raw_session("same").unwrap();
         assert!(first.req_body_raw.is_empty());
         assert_eq!(first.timings, timings);
+        assert_eq!(serde_json::json!(first.rule_trace), trace);
         assert!(!first.request_body_decoded && !first.response_body_decoded);
         assert!(
             store

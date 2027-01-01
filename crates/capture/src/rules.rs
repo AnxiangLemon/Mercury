@@ -5,6 +5,9 @@ use std::fs;
 use std::path::Path;
 use url::Url;
 
+pub mod trace;
+use trace::{BodyResult, Phase, PhaseTrace};
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Rule {
@@ -223,7 +226,7 @@ pub fn apply_request_rules(
     body: &mut Vec<u8>,
 ) -> RequestRuleOutcome {
     let mut edits = Vec::new();
-    let outcome = plan_request(rules, method, url, headers, &mut edits);
+    let outcome = plan_request(rules, method, url, headers, &mut edits, None);
     if let Ok(Some(result)) = edit_body(body, &edits, 16 << 20) {
         *body = result;
     }
@@ -238,10 +241,15 @@ pub(crate) fn plan_request<'a>(
     url: &mut String,
     headers: &mut BTreeMap<String, String>,
     edits: &mut Vec<&'a CompiledEdit>,
+    mut trace: Option<&mut PhaseTrace>,
 ) -> RequestRuleOutcome {
     let mut breakpoint = false;
     for cr in rules {
-        if !cr.matches(method, url) {
+        let matched = cr.matches(method, url);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.visit(cr, Phase::Request, matched);
+        }
+        if !matched {
             continue;
         }
         match cr.rule.action.as_str() {
@@ -261,12 +269,17 @@ pub(crate) fn plan_request<'a>(
                 if let Some(resp) = build_map_local_response(&cr.rule, url) {
                     return RequestRuleOutcome::Respond(resp);
                 }
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.mapping_unavailable();
+                }
             }
             "mapRemote" => {
                 if let Ok(mapped) = cr.map_remote_url(url)
                     && !mapped.is_empty()
                 {
                     *url = mapped;
+                } else if let Some(trace) = trace.as_deref_mut() {
+                    trace.mapping_unavailable();
                 }
             }
             "rewrite" => {
@@ -274,7 +287,12 @@ pub(crate) fn plan_request<'a>(
                     match ce.edit.target.as_str() {
                         "url" => apply_string_edit(url, ce),
                         "requestHeader" => apply_header_edit(headers, ce),
-                        "requestBody" => edits.push(ce),
+                        "requestBody" => {
+                            edits.push(ce);
+                            if let Some(trace) = trace.as_deref_mut() {
+                                trace.body = Some(BodyResult::Skipped);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -298,7 +316,7 @@ pub fn apply_response_rules(
     body: &mut Vec<u8>,
 ) -> bool {
     let mut edits = Vec::new();
-    let pause = plan_response(rules, method, url, status, headers, &mut edits);
+    let pause = plan_response(rules, method, url, status, headers, &mut edits, None);
     if let Ok(Some(result)) = edit_body(body, &edits, 16 << 20) {
         *body = result;
     }
@@ -312,10 +330,15 @@ pub(crate) fn plan_response<'a>(
     status: &mut u16,
     headers: &mut BTreeMap<String, String>,
     edits: &mut Vec<&'a CompiledEdit>,
+    mut trace: Option<&mut PhaseTrace>,
 ) -> bool {
     let mut breakpoint = false;
     for cr in rules {
-        if !cr.matches(method, url) {
+        let matched = cr.matches(method, url);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.visit(cr, Phase::Response, matched);
+        }
+        if !matched {
             continue;
         }
         match cr.rule.action.as_str() {
@@ -330,7 +353,12 @@ pub(crate) fn plan_response<'a>(
                             }
                         }
                         "responseHeader" => apply_header_edit(headers, ce),
-                        "responseBody" => edits.push(ce),
+                        "responseBody" => {
+                            edits.push(ce);
+                            if let Some(trace) = trace.as_deref_mut() {
+                                trace.body = Some(BodyResult::Skipped);
+                            }
+                        }
                         _ => {}
                     }
                 }

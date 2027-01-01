@@ -165,6 +165,7 @@ async function selectSocket(t) {
   const scope = ui.effectScope()
   const selected = ref(null), selectedId = ref(null), active = ref(true)
   const selectedWsIndex = ref(-1), wsViewMode = ref('text')
+  const sideTab = ref('req')
   const parts = ui.useSniffDetailParts({ selectedId })
   const calls = []
   mock.detail = (id, includeFrames) => {
@@ -175,7 +176,7 @@ async function selectSocket(t) {
   const selection = scope.run(() => ui.useSniffSelection({
     ...parts, selectedId, selected, active, selectedWsIndex, wsViewMode,
     selectedWsFrame: ui.computed(() => selected.value?.wsMessages?.[selectedWsIndex.value]),
-    detailVisible: ref(true), sideTab: ref('req'), showDissectTab: ref(false),
+    detailVisible: ref(true), sideTab, showDissectTab: ref(false),
     detailLoading: ref(false), resTab: ref('raw'), showResRawTab: ref(true),
     reqBodyExpanded: ref(false), resBodyExpanded: ref(false), syncBodyViewModes() {},
     displaySessions: sniffSessions, containsVisible: id => !!loadedSniffSession(id),
@@ -183,8 +184,28 @@ async function selectSocket(t) {
   t.after(() => { selection.closeDetail(); scope.stop(); ui.clearSniffSessions() })
   await selection.onRowClick(initial)
   assert.equal(selectedWsIndex.value, 2)
-  return { ...selection, ...parts, calls, selected, active, selectedWsIndex, wsViewMode }
+  return { ...selection, ...parts, calls, selected, active, selectedWsIndex, wsViewMode, sideTab }
 }
+
+test('规则页保留用户在详情加载期间的选择，切换到 WS 和 SSE 仍默认进入消息与事件', async t => {
+  const v = await selectSocket(t)
+  assert.equal(v.sideTab.value, 'messages')
+  const detail = Promise.withResolvers()
+  mock.detail = () => detail.promise
+  const pending = v.onRowClick(row(2, 2, { protocol: 'HTTP' }))
+  v.sideTab.value = 'rules'
+  detail.resolve(row(2, 2, { protocol: 'HTTP', ruleTrace: { enabled: false } }))
+  await pending
+  assert.equal(v.sideTab.value, 'rules')
+  assert.equal(v.selected.value.ruleTrace.enabled, false)
+  for (const [seq, protocol, expected] of [[3, 'HTTP', 'rules'], [4, 'SSE', 'sse'], [5, 'WebSocket', 'messages']]) {
+    const next = row(seq, seq, { protocol })
+    mock.detail = () => next
+    v.sideTab.value = 'rules'
+    await v.onRowClick(next)
+    assert.equal(v.sideTab.value, expected)
+  }
+})
 
 test('帧增量只取上次游标之后的内容，读取期间改变选区和查看模式仍有效', async t => {
   const v = await selectSocket(t)
