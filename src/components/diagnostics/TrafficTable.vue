@@ -16,6 +16,7 @@
     </div>
     <div class="diag-tools subtle traffic-meta">
       <span v-if="archive" class="file-name" :title="fileName">{{ fileName || '本地 HAR 或 Mercury v3 JSON' }}</span>
+      <span v-else-if="capture" class="file-name" title="手动刷新抓包摘要，筛选与导出仅包含已读取的记录">Sniff 快照</span>
       <span v-else class="file-name">Client HTTP</span>
       <span v-if="archive && fileFormat" class="file-tag">{{ fileFormat }}</span>
       <span>{{ rows.length }}{{ rows.length!==items.length ? ' / '+items.length : '' }} 条</span>
@@ -30,19 +31,26 @@
       <div class="spacer" />
       <button v-if="hasFilters" class="text-button" @click="reset">重置筛选</button>
       <button v-if="archive && fileName" class="text-button" @click="$emit('close')">关闭文件</button>
-      <button v-if="!archive" class="text-button" @click="$emit('refresh')">刷新</button>
+      <button v-if="capture && more" class="text-button" :disabled="busy" @click="$emit('earlier')">加载更早</button>
+      <button v-if="!archive" class="text-button" :disabled="capture && busy" @click="$emit('refresh')">
+        {{ capture && busy ? '读取中…' : '刷新' }}
+      </button>
     </div>
-    <div v-if="!rows.length" class="empty diag-empty">
+    <p v-if="capture && notice" role="alert" class="diag-hint">{{ notice }}</p>
+    <div v-if="capture && busy && !items.length" role="status" class="empty diag-empty">正在读取抓包摘要…</div>
+    <div v-else-if="!rows.length" class="empty diag-empty">
       <el-icon :size="36"><Document v-if="archive"/><Connection v-else/></el-icon>
       <strong>{{ emptyTitle }}</strong>
       <p v-if="items.length">换个关键词或清除筛选条件。</p>
       <p v-else-if="archive">打开或拖入 HAR 或 Mercury v3 会话 JSON 文件。<br>只在本地读取性能摘要，不显示请求头或正文。</p>
+      <p v-else-if="capture">在 Sniff 抓包或导入历史会话后，刷新即可查看耗时和收发大小。</p>
       <p v-else>在 Client 发送 HTTP 请求后，可在这里筛选和对比耗时。<br>也可以拖入本地 HAR、JSON 或 PCAP 文件。</p>
       <el-button v-if="items.length" size="small" @click="reset">清除筛选</el-button>
       <div v-else class="diag-tools">
         <el-button v-if="archive" type="primary" size="small" @click="$emit('open')">选择文件</el-button>
+        <el-button v-else-if="capture" type="primary" size="small" @click="$emit('sniff')">打开 Sniff</el-button>
         <el-button v-else type="primary" size="small" @click="$emit('client')">打开 Client</el-button>
-        <el-button size="small" @click="$emit('sample')">查看 HAR 示例</el-button>
+        <el-button v-if="!capture" size="small" @click="$emit('sample')">查看 HAR 示例</el-button>
       </div>
     </div>
     <div v-else class="traffic-body diag-box">
@@ -65,7 +73,7 @@
         <el-pagination v-if="rows.length>pageSize" v-model:current-page="page" size="small" layout="prev, pager, next" :page-size="pageSize" :total="rows.length" />
       </div>
       <aside v-if="current" class="detail selectable">
-        <h3>请求概览</h3>
+        <h3>请求概览<span v-if="capture"> · #{{ current.seq }}{{ current.streaming ? ' · 传输中' : '' }}</span></h3>
         <p class="address">{{ current.url || '无有效 URL' }}</p>
         <dl>
           <dt>请求方法</dt><dd>{{ current.method }}</dd>
@@ -74,21 +82,23 @@
           <dt>耗时</dt><dd>{{ current.ms == null ? '—' : current.ms + ' ms' }}</dd>
           <template v-if="current.protocol"><dt>协议</dt><dd>{{ current.protocol }}</dd></template>
           <template v-if="current.contentType"><dt>类型</dt><dd>{{ current.contentType }}</dd></template>
-          <template v-if="current.bytes!=null"><dt>响应大小</dt><dd>{{ size(current.bytes) }}</dd></template>
+          <template v-if="current.bytes!=null"><dt>{{ capture ? '收发合计' : '响应大小' }}</dt><dd>{{ size(current.bytes) }}</dd></template>
         </dl>
         <div v-if="phases.length" class="phases">
           <h3>耗时分布</h3>
           <div v-for="part in phases" :key="part.name"><span>{{ part.name }}</span><i><em :style="{width:part.share+'%'}"/></i><span>{{ part.ms }} ms</span></div>
-          <p v-if="current.phases.ssl>=0 && current.phases.connect>=0" class="diag-hint">TLS 时间可能已计入连接阶段。</p>
+          <p v-if="current.phases.ssl>=0 && current.phases.connect>=0" class="diag-hint">{{ capture ? '连接阶段已包含 TLS 时间。' : 'TLS 时间可能已计入连接阶段。' }}</p>
         </div>
         <div class="diag-tools">
+          <el-button v-if="capture" size="small" type="primary" @click="$emit('sniff',current)">在 Sniff 中查看</el-button>
           <el-button size="small" @click="showPreview">预览脱敏摘要</el-button>
           <button v-if="current.host && !host" class="text-button" @click="host=current.host">只看此站</button>
         </div>
         <p class="subtle">省略了参数、请求头和正文。导出还会隐藏站点与路径。</p>
+        <p v-if="capture" class="subtle">摘要按读取时的状态显示，筛选和导出只包含已加载的记录。</p>
       </aside>
     </div>
-    <CompareRequests v-model="compareOpen" :rows="comparison" :archive="archive" />
+    <CompareRequests v-model="compareOpen" :rows="comparison" :archive="archive" :capture="capture" />
     <el-dialog v-model="previewOpen" title="本条记录的脱敏摘要" width="min(620px,calc(100vw - 40px))" append-to-body destroy-on-close class="workbench-dialog">
       <p class="diag-hint">站点已替换为临时编号。摘要仍包含时间、耗时和数值信息。</p>
       <el-input v-model="preview" type="textarea" readonly :rows="14" aria-label="脱敏预览" class="summary-preview" />
@@ -100,7 +110,7 @@
   </section>
 </template>
 <script setup>
-import { ref, computed, watch, onDeactivated } from 'vue'
+import { ref, computed, watch, onDeactivated, nextTick } from 'vue'
 import CompareRequests from './CompareRequests.vue'
 import { Search, Download, Document, Connection } from '@element-plus/icons-vue'
 import { anonymousHar, filterRows, statistics, phaseLabels } from '@/utils/traffic'
@@ -108,8 +118,11 @@ import { formatClock, formatDuration } from '@/utils/sniff'
 import { size } from '@/utils/diagnostics'
 import { saveReport } from '@/composables/useDiagnostics'
 import { toastSuccess, toastError } from '@/utils/notification'
-const props=defineProps({ items:{type: /** @type {import('vue').PropType<Array<ReturnType<typeof import('@/utils/traffic').record>>>} */ (Array), required:true}, archive:Boolean, fileName:String, fileFormat:String })
-defineEmits(['open','close','sample','refresh','client'])
+const props=defineProps({
+  items:{type: /** @type {import('vue').PropType<Array<ReturnType<typeof import('@/utils/traffic').record> & {seq?:number,streaming?:boolean}>>} */ (Array), required:true},
+  archive:Boolean, fileName:String, fileFormat:String, capture:Boolean, busy:Boolean, more:Boolean, notice:String,
+})
+defineEmits(['open','close','sample','refresh','client','sniff','earlier'])
 const status=ref('all'),query=ref(''),method=ref(''),host=ref(''),sort=ref(0)
 const chosen=ref(null),search=ref(null),scroll=ref(null),page=ref(1),pageSize=250
 const selected=ref(new Set()),previewOpen=ref(false),preview=ref('')
@@ -142,7 +155,7 @@ function togglePage() {
 }
 const current=computed(()=>pageRows.value.find(r=>r.id===chosen.value) ?? pageRows.value[0])
 const longest=computed(()=>rows.value.reduce((n,r)=>Math.max(n,r.ms||0),1))
-const emptyTitle=computed(()=>props.items.length ? '没有匹配的记录' : props.archive ? (props.fileName?'文件中没有记录':'打开离线请求摘要') : '还没有请求记录')
+const emptyTitle=computed(()=>props.items.length ? '没有匹配的记录' : props.archive ? (props.fileName?'文件中没有记录':'打开离线请求摘要') : props.capture ? '还没有抓包记录' : '还没有请求记录')
 
 const phases=computed(()=>Object.entries(phaseLabels).flatMap(([key,name])=>{
   const v=current.value?.phases[key]
@@ -175,7 +188,17 @@ function save(){
   const chosenRows=selected.value.size ? rows.value.filter(r=>selected.value.has(r.id)) : rows.value
   if (chosenRows.length) void saveReport('mercury-summary.har',anonymousHar(chosenRows))
 }
-defineExpose({reset,focus:()=>search.value?.focus()})
+async function reveal(id) {
+  reset()
+  await nextTick()
+  const index = rows.value.findIndex(row=>row.id===id)
+  if (index < 0) return
+  page.value = Math.floor(index/pageSize)+1
+  chosen.value = id
+  await nextTick()
+  scroll.value?.querySelector('.chosen')?.scrollIntoView({ block:'nearest' })
+}
+defineExpose({reset,reveal,focus:()=>search.value?.focus()})
 </script>
 <style scoped>
 .traffic-tools > :deep(.el-input){flex:1;min-width:140px}

@@ -51,6 +51,7 @@ pub const METHODS: &[&str] = &[
     // Sessions / History / Search / Export
     "GetCaptures",
     "GetCapturePage",
+    "GetCaptureDiagnosticPage",
     "GetCaptureChanges",
     "GetCaptureWsPage",
     "GetCaptureSummary",
@@ -434,6 +435,17 @@ impl CaptureService {
 
             // Sessions
             "GetCaptures" => Ok(json!(self.proxy.get_captures())),
+            "GetCaptureDiagnosticPage" => {
+                let before = i64_arg(args, 0).unwrap_or(0);
+                let limit = usize_arg(args, 1).unwrap_or(500);
+                let focus = str_arg(args, 2).unwrap_or("").to_owned();
+                let store = self.proxy.store.clone();
+                tokio::task::spawn_blocking(move || {
+                    json!(store.diagnostic_page(before, limit, &focus))
+                })
+                .await
+                .map_err(|_| "读取抓包摘要失败".to_owned())
+            }
             "GetCapturePage" => {
                 let before = i64_arg(args, 0).unwrap_or(0);
                 let limit = usize_arg(args, 1).unwrap_or(500);

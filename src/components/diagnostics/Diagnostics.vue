@@ -3,7 +3,7 @@
     <header class="diagnostics-top diag-tools">
       <nav aria-label="诊断来源" class="source-tabs">
         <button v-for="item in tabs" :key="item.id" type="button" :aria-pressed="source===item.id" :aria-label="item.label"
-          :data-source="item.id" @click="source=item.id">
+          :data-source="item.id" @click="selectSource(item.id)">
           {{ item.label }}<i v-if="item.id==='events' && events.length && !paused" aria-hidden="true" title="有活动记录" />
         </button>
       </nav>
@@ -11,10 +11,12 @@
       <el-button size="small" :icon="FolderOpened" :loading="loading" @click="openFile()">打开文件</el-button>
       <el-button size="small" :icon="QuestionFilled" @click="guide=true">如何记录</el-button>
     </header>
-    <KeepAlive :max="2">
-      <TrafficTable v-if="source==='client'||source==='file'" :key="source" :items="source==='client'?client:archive"
+    <KeepAlive :max="3">
+      <TrafficTable v-if="['client','file','sniff'].includes(source)" :key="source" :items="items"
         ref="table" :archive="source==='file'" :file-name="fileName" :file-format="format"
-        @client="openClient" @refresh="refresh" @sample="example('har')" @open="openFile()" @close="clearFile" />
+        :capture="source==='sniff'" :busy="busy" :more="hasMore" :notice="notice"
+        @client="openClient" @refresh="refreshTable" @earlier="load({earlier:true})"
+        @sniff="openSniff" @sample="example('har')" @open="openFile()" @close="clearFile" />
     </KeepAlive>
     <ActivityLog v-if="source==='events'" @client="openClient" />
     <NetworkUsage v-show="source==='usage'" :visible="source==='usage'" />
@@ -50,12 +52,14 @@
 </template>
 
 <script setup>
-import { ref, shallowRef, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, shallowRef, computed, onActivated, onDeactivated, onMounted, onUnmounted, nextTick } from 'vue'
 import { FolderOpened, QuestionFilled } from '@element-plus/icons-vue'
 import { ListRequestHistory, SelectHarFile, LoadTrafficExample } from '@/desktop/api'
 import { Events } from '@/desktop/runtime'
 import { registerFileDropHandler } from '@/composables/useAppFileDrop'
-import { useCommandTarget } from '@/composables/useCommandPalette'
+import { requestCommandTarget, useCommandTarget } from '@/composables/useCommandPalette'
+import { useSniffDiagnostics } from '@/composables/useSniffDiagnostics'
+import { sniffSessionKey } from '@/utils/sniffTraffic'
 import { events, paused } from '@/composables/useDiagnostics'
 import { COMPONENTS } from '@/constants'
 import { record } from '@/utils/traffic'
@@ -67,13 +71,39 @@ import NetworkUsage from './NetworkUsage.vue'
 
 const emit = defineEmits(['navigate'])
 const tabs = [
-  {id:'client',label:'Client 记录'}, {id:'events',label:'连接事件'}, {id:'usage',label:'网卡用量'},
+  {id:'client',label:'Client 记录'}, {id:'sniff',label:'Sniff 抓包'}, {id:'events',label:'连接事件'}, {id:'usage',label:'网卡用量'},
   {id:'file',label:'离线 HAR / JSON'}, {id:'stats',label:'PCAP 统计'},
 ]
 const client = shallowRef([]), archive = shallowRef([]), trace = shallowRef(null)
 const fileName = ref(''), format = ref(''), source = ref('client')
 const loading=ref(false), guide=ref(false), table=ref(null)
 const openClient=()=>emit('navigate',COMPONENTS.REQUEST)
+const { records, busy, hasMore, notice, clear, load } = useSniffDiagnostics()
+const items = computed(()=>source.value==='sniff' ? records.value : source.value==='file' ? archive.value : client.value)
+
+function refreshTable() {
+  if (source.value === 'sniff') void load()
+  else void refresh()
+}
+
+async function selectSource(name, target = null) {
+  source.value = name
+  if (name !== 'sniff') return
+  const id = await load({ target })
+  if (!id || source.value !== 'sniff') return
+  await nextTick()
+  await table.value?.reveal(id)
+}
+
+function openSniff(row) {
+  requestCommandTarget(COMPONENTS.CAPTURE, { session: row ? sniffSessionKey(row) : null })
+  emit('navigate',COMPONENTS.CAPTURE)
+}
+
+onDeactivated(clear)
+onActivated(()=>{
+  if (source.value==='sniff' && !busy.value && !records.value.length) void load()
+})
 
 let loadId=0
 async function refresh() {
@@ -123,12 +153,12 @@ const drop = registerFileDropHandler((x,y,paths)=>{
 
 onMounted(refresh)
 onUnmounted(()=>{loadId++;stop();drop()})
-useCommandTarget(COMPONENTS.DIAGNOSTICS,async ({ search, source: target, openFile: open, guide: help })=>{
+useCommandTarget(COMPONENTS.DIAGNOSTICS,async ({ search, source: target, session, openFile: open, guide: help })=>{
   if (help) guide.value=true
-  if (tabs.some(t=>t.id===target)) source.value=target
+  if (tabs.some(t=>t.id===target)) await selectSource(target, session)
   if (open) await openFile()
   if (search) {
-    if (!['client','file'].includes(source.value)) source.value='client'
+    if (!['client','file','sniff'].includes(source.value)) source.value='client'
     await nextTick()
     table.value?.focus()
   }

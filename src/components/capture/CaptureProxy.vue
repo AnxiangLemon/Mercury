@@ -181,7 +181,8 @@
                   sideTab === 'messages',
               }"
             >
-              <SniffWaterfall v-if="sideTab === 'timing'" :session="selected" :loading="detailLoading" />
+              <SniffWaterfall v-if="sideTab === 'timing'" :session="selected" :loading="detailLoading"
+                @analyze="proxy.openDiagnostics(selected)" />
               <SniffRuleTrace
                 v-else-if="sideTab === 'rules'"
                 :key="selected.id"
@@ -442,6 +443,9 @@ import { Close, CopyDocument, Connection, Grid } from '@element-plus/icons-vue';
 import { historyHost, historyLoading } from '@/composables/useSniffSessions';
 import { useCaptureProxy } from '@/composables/useCaptureProxy';
 import { useSniffCompare } from '@/composables/sniff/useSniffCompare';
+import { sameSniffSession } from '@/utils/sniffTraffic';
+import { GetCaptureSummary } from '@/desktop/api';
+import { toastWarning } from '@/utils/notification';
 import SniffCompareDialog from './SniffCompareDialog.vue';
 import { useSniffSearchNavigation } from '@/composables/sniff/useSniffSearchNavigation';
 import HistoryControls from '../HistoryControls.vue';
@@ -894,13 +898,31 @@ async function backToSearch() {
   if (await returnToSearch()) emit('return-search');
 }
 
-/** 其他入口只根据会话 ID 打开，不沿用搜索命中。 */
-async function openSession(id) {
+/** 外部跳转先等历史同步完成，避免初始化的第一页覆盖要定位的旧会话。 */
+async function openSession(id, key = null) {
+  const generation = pageGeneration;
+  const current = () => generation === pageGeneration && props.active;
+  await viewReady;
+  if (!current()) return;
+  if (key) {
+    const latest = await GetCaptureSummary(id).catch(() => null);
+    if (!current()) return;
+    if (!sameSniffSession(key, latest)) {
+      toastWarning('原会话已被清理或替换，请刷新抓包摘要');
+      return;
+    }
+  }
   dismissSearch();
   boundActiveFilter.value = 'all';
   boundSearchText.value = '';
   await nextTick();
-  const row = await revealSession(id);
+  if (!current()) return;
+  const row = await revealSession(id, current);
+  if (!current()) return;
+  if (key && !sameSniffSession(key, row)) {
+    toastWarning('此会话暂时无法定位，请刷新抓包摘要');
+    return;
+  }
   if (row) await onRowClick(row);
 }
 
@@ -960,6 +982,7 @@ defineExpose({
 
 // 初次挂载也会触发 onActivated，首次历史只加载一次。
 let pageGeneration = 0;
+let viewReady = Promise.resolve();
 function handleProxyKeydown(event) {
   if (!comparison.value && !event.target?.closest?.('.request-compare')) onGlobalKeydown(event);
 }
@@ -968,13 +991,15 @@ onMounted(async () => {
   requestAnimationFrame(initSideDetailWidth);
   window.addEventListener('resize', initSideDetailWidth);
   window.addEventListener('keydown', handleProxyKeydown);
-  await initSniffView(() => generation === pageGeneration);
+  viewReady = initSniffView(() => generation === pageGeneration);
+  await viewReady;
 });
 
 onActivated(async () => {
   if (!pageGeneration) return;
   const generation = ++pageGeneration;
-  await resumeSniffView(() => generation === pageGeneration);
+  viewReady = resumeSniffView(() => generation === pageGeneration);
+  await viewReady;
 });
 
 onDeactivated(() => {

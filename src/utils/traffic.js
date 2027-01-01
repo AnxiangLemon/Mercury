@@ -55,7 +55,9 @@ export function anonymousHar(rows) {
       const ms = r.phases?.[key]
       timings[key] = Number.isFinite(ms) && ms >= 0 ? ms : -1
     }
-    const size = Number.isSafeInteger(r.bytes) && r.bytes >= 0 ? r.bytes : -1
+    // Sniff displays the total transferred bytes. HAR content.size is response-only.
+    const response = Object.hasOwn(r, 'responseBytes') ? r.responseBytes : r.bytes
+    const size = Number.isSafeInteger(response) && response >= 0 ? response : -1
     const sizes = { headersSize: -1, bodySize: -1 }
     const empty = { cookies: [], headers: [], httpVersion, ...sizes }
     return {

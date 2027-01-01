@@ -10,6 +10,8 @@ import { openSessionInRequest } from '@/composables/useRequestNavigation';
 import { bypassSslHost, openSniffSettings } from '@/composables/useSniffSettings';
 import { openProtoEditor } from '@/composables/useProtoEditor';
 import { COMPONENTS } from '@/constants';
+import { requestCommandTarget } from '@/composables/useCommandPalette';
+import { sniffSessionKey } from '@/utils/sniffTraffic';
 import { formatHexBytes, payloadBytes } from '@/utils/codecBytes';
 import { bytesToBase64 } from '@/utils/responseFormat';
 import { redactRequestData } from '@/utils/shareRedaction';
@@ -45,10 +47,17 @@ export function useSniffActions({
 
   const contextMenuItems = ref([]);
 
+  function openDiagnostics(session) {
+    if (!session?.id || typeof onNavigate !== 'function') return;
+    requestCommandTarget(COMPONENTS.DIAGNOSTICS, { source: 'sniff', session: sniffSessionKey(session) });
+    onNavigate(COMPONENTS.DIAGNOSTICS);
+  }
+
   function buildContextMenuItems(session) {
     const mark = session ? sessionMarks.value[session.id] : null;
     const items = [
       { label: '打开到 Client', action: 'openInRequest' },
+      { label: '在 Diagnostics 中分析', action: 'diagnostics' },
       { label: '编辑 Protobuf 并重放', action: 'editProto' },
       { label: '用解析器解析', action: 'httpDissect' },
       { label: '复制 URL', action: 'copyUrl' },
@@ -183,6 +192,7 @@ export function useSniffActions({
   const handleContextAction = async (action) => {
     const session = contextSession.value;
     if (!session) return;
+    if (action === 'diagnostics') return openDiagnostics(session);
     if (action === 'openInRequest') {
       try {
         const { target, bytes } = await loadReplaySource(session);
@@ -396,7 +406,7 @@ export function useSniffActions({
   };
 
   return {
-    httpDissectBusy, rowClassName, contextMenuItems, onRowContextMenu, runHTTPDissect,
+    httpDissectBusy, rowClassName, contextMenuItems, onRowContextMenu, runHTTPDissect, openDiagnostics,
     batchHTTPDissect, handleContextAction, rowEventHandlers, copyPane, clearData,
     exportSniffSessions, exportSniffHAR, exportFilteredSessions, importSniffSessions,
   };

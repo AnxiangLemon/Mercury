@@ -161,7 +161,7 @@ async function checkSniffHistory() {
   const wireSize = 4 * 1024 * 1024 + 11
   const http = {
     id:'offline-http',seq:1,timestamp,method:'POST',host:'body.example.invalid',path:'/preview',
-    url:'https://body.example.invalid/preview',scheme:'https',protocol:'HTTPS',httpVersion:'HTTP1',
+    url:'https://body.example.invalid/preview?private-marker=1',scheme:'https',protocol:'HTTPS',httpVersion:'HTTP1',
     statusCode:200,duration:51,contentType:'text/plain',requestSize:1200,responseSize:3,totalSize:1203,
     timings:{...timings,tcp:1,reused:false,upstreamVersion:'HTTP/2',firstBody:40},
     ruleTrace:{
@@ -214,6 +214,12 @@ async function checkSniffHistory() {
   const first = await invoke('GetCapturePage',0,20,'')
   assert.equal(first.items.length,3)
   assert.ok(first.items.every(row=>!row.sseStats && !row.ruleTrace))
+  const snapshotPage = await invoke('GetCaptureDiagnosticPage',0,1,http.id)
+  assert.equal(snapshotPage.hasMore,true)
+  assert.equal(snapshotPage.nextBefore,3)
+  assert.deepEqual(snapshotPage.items.map(r=>r.id),[http.id,stream.id])
+  assert.equal(snapshotPage.items[0].timings.firstBody,40)
+  assert.doesNotMatch(JSON.stringify(snapshotPage),/private-marker|sseStats|ruleTrace|headers|wsMessages|BodyB64|gzip/)
   assert.ok(first.revision > before.revision)
   const gap = await invoke('GetCaptureChanges',before.revision,1)
   assert.ok(gap.reset)
@@ -352,7 +358,28 @@ async function checkSniffHistory() {
   await tab('耗时').click()
   await timing.getByText('复用连接',{exact:true}).waitFor()
   assert.match(await timing.locator('.timing-markers').innerText(),/5 ms[\s\S]+7 ms/)
-  console.log('Sniff rollback, revisions, HAR, body previews and WebSocket pages OK')
+  await view.locator('.url-cell-text').filter({hasText:http.host}).first().click()
+  await tab('耗时').click()
+  await view.getByRole('button',{name:'在 Diagnostics 中分析',exact:true}).click()
+  const diagnostics = page.locator('.offline-diagnostics')
+  await diagnostics.locator('[data-source="sniff"][aria-pressed="true"]').waitFor()
+  await diagnostics.locator('.line.chosen').filter({hasText:http.host}).waitFor()
+  assert.equal(await diagnostics.locator('.line').count(),3)
+  assert.equal(await diagnostics.locator('.detail .address').innerText(),'https://body.example.invalid/preview')
+  assert.match(await diagnostics.locator('.detail').innerText(),/收发合计/)
+  assert.match(await diagnostics.locator('.phases').innerText(),/等待\s+27 ms/)
+  await diagnostics.getByRole('button',{name:'预览脱敏摘要',exact:true}).click()
+  const preview = await page.locator('.summary-preview textarea').inputValue()
+  assert.doesNotMatch(preview,/private-marker|body\.example|preview|offline-http|ruleTrace|gzip/)
+  assert.equal(JSON.parse(preview).log.entries[0].response.content.size,3)
+  await page.locator('.el-dialog:visible').getByRole('button',{name:'关闭',exact:true}).click()
+  await page.locator('.summary-preview').waitFor({state:'hidden'})
+  await diagnostics.locator('.line').filter({hasText:socket.host}).click()
+  await diagnostics.getByRole('button',{name:'在 Sniff 中查看',exact:true}).click()
+  await view.locator('.sniff-side-host').filter({hasText:socket.host}).waitFor()
+  await view.locator('.ws-msg-row.active .ws-id').filter({hasText:'#134'}).waitFor()
+  assert.equal((await invoke('GetCaptureStatus')).running,false)
+  console.log('Sniff rollback, revisions, HAR, previews, WS, timing, rules, health, search, comparison, SSE and Diagnostics OK')
 }
 
 try {

@@ -1,12 +1,8 @@
 import { onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { GetCaptureDetail } from '@/desktop/api'
 import { toastWarning } from '@/utils/notification'
-import { compareSniffDetails } from '@/utils/sniffTraffic'
+import { compareSniffDetails, sameSniffSession as matches, sniffSessionKey } from '@/utils/sniffTraffic'
 import { historyDelta, historyHost, historyPageRevision, loadedSniffSession, sniffSessions } from '../useSniffSessions'
-
-function matches(key, row) {
-  return row?.id === key.id && (!key.seq || row.seq === key.seq) && (!key.timestamp || row.timestamp === key.timestamp)
-}
 
 /** 对比只保存身份和脱敏结果，独立于普通选中、列表索引和会话标记。 */
 export function useSniffCompare() {
@@ -41,7 +37,7 @@ export function useSniffCompare() {
 
   async function pickComparison(row, number) {
     if (!compareMode.value || !row?.id || compareTarget.value) return
-    const key = { id: row.id, seq: row.seq, timestamp: row.timestamp, number }
+    const key = { ...sniffSessionKey(row), number }
     const first = baseline.value
     if (!first) { baseline.value = key; return }
     if (first.id === row.id) { resetBaseline(); return }

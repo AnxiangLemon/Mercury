@@ -84,7 +84,8 @@ const MODULES = APP_MODULES.map(({ id, title, hint, alias }) => ({
 }))
 
 const ACTIONS = [
-  ['搜索请求记录', 'Client 记录与离线 HAR', go(COMPONENTS.DIAGNOSTICS, { search: true })],
+  ['搜索请求记录', 'Client、Sniff 记录与离线 HAR', go(COMPONENTS.DIAGNOSTICS, { search: true })],
+  ['分析抓包摘要', 'Sniff 会话耗时与收发大小', go(COMPONENTS.DIAGNOSTICS, { source: 'sniff' })],
   ['查看连接事件', 'WebSocket / SSE / gRPC', go(COMPONENTS.DIAGNOSTICS, { source: 'events' })],
   ['查看网卡用量', 'Windows 网络收发统计', go(COMPONENTS.DIAGNOSTICS, { source: 'usage' })],
   ['打开诊断文件', 'HAR / Mercury 会话 / PCAP / PCAPNG', go(COMPONENTS.DIAGNOSTICS, { openFile: true })],

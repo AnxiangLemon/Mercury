@@ -1,4 +1,5 @@
 mod changes;
+mod diagnostics;
 mod export;
 pub mod har;
 pub mod search;

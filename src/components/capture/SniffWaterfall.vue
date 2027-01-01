@@ -35,6 +35,9 @@
       </div>
       <p>到达时间从请求开始计算。— 表示无需此阶段或未记录，0 ms 表示计时结果为零。</p>
     </template>
+    <el-button size="small" link type="primary" class="sniff-analyze" @click="$emit('analyze')">
+      在 Diagnostics 中分析
+    </el-button>
   </section>
 </template>
 
@@ -43,6 +46,7 @@ import { computed } from 'vue'
 import { sniffWaterfall } from '@/utils/sniffTiming.js'
 
 const props = defineProps({ session: { type: Object, required: true }, loading: Boolean })
+defineEmits(['analyze'])
 const chart = computed(() => sniffWaterfall(props.session))
 const ms = n => n == null ? '—' : n + ' ms'
 const state = computed(() => {
@@ -78,6 +82,7 @@ function bar(row) {
   gap: 6px 16px;
 }
 .timing-summary { justify-content: space-between; }
+.sniff-analyze { margin-top: 12px; }
 .timing-summary strong { margin-left: 6px; font-size: 1.3em; }
 .timing-meta, .timing-empty, .timing-axis, p { color: var(--secondary-text); }
 .timing-meta, .timing-empty { margin-top: 10px; }

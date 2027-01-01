@@ -21,10 +21,19 @@ export function sniffTrafficRecord(row) {
   })
 }
 
-function comparisonRow(row) {
+export function sniffSessionKey(row) {
+  return { id: row.id, seq: row.seq, timestamp: row.timestamp }
+}
+
+export function sameSniffSession(key, row) {
+  return !!key?.id && row?.id === key.id && (!key.seq || row.seq === key.seq)
+    && (!key.timestamp || row.timestamp === key.timestamp)
+}
+
+export function sniffDiagnosticRecord(row) {
   return {
     ...sniffTrafficRecord(row),
-    seq: size(row.seq), streaming: !!row.streaming,
+    seq: size(row.seq), timestamp: row.timestamp, streaming: !!row.streaming,
     requestBytes: size(row.requestSize), responseBytes: size(row.responseSize),
   }
 }
@@ -83,7 +92,7 @@ function compareBody(first, second, side) {
 
 export function compareSniffDetails(first, second) {
   return {
-    rows: [comparisonRow(first), comparisonRow(second)],
+    rows: [sniffDiagnosticRecord(first), sniffDiagnosticRecord(second)],
     sections: [
       { label: '请求', headers: headerChanges(first.headers, second.headers), body: compareBody(first, second, 'request') },
       { label: '响应', headers: headerChanges(first.responseHeaders, second.responseHeaders), body: compareBody(first, second, 'response') },

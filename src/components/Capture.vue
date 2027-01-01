@@ -442,7 +442,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue';
+import { ref, computed, watch, onMounted, nextTick } from 'vue';
 import ModuleSubNav from '@/components/ui/ModuleSubNav.vue'
 import {
   VideoPlay,
@@ -486,9 +486,13 @@ const nicRef = ref(null);
 const capturePrefs = getPrefSection('capture') || {};
 
 const captureView = ref(capturePrefs.view === 'tcp' ? 'tcp' : 'http');
-useCommandTarget(COMPONENTS.CAPTURE, () => {
+useCommandTarget(COMPONENTS.CAPTURE, async ({ session }) => {
   captureView.value = 'http';
-  sniffSearchOpen.value = true;
+  sniffSearchOpen.value = session === undefined;
+  if (session?.id) {
+    await nextTick();
+    await proxyRef.value?.openSession(session.id, session);
+  }
 });
 const captureViewItems = [
   { key: 'tcp', label: 'TCP / UDP' },
