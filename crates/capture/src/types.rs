@@ -152,6 +152,31 @@ pub struct CaptureTimings {
     pub receive: i64,
 }
 
+pub(crate) const SSE_TIMELINE_LIMIT: usize = 2048;
+
+/// All offsets are measured at the proxy, in milliseconds since request start.
+/// Numeric metadata only, even when the body is retained in memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SseStats {
+    pub headers_ms: u64,
+    pub first_byte_ms: Option<u64>,
+    pub last_activity_ms: Option<u64>,
+    pub encoded: bool,
+    pub event_count: u64,
+    pub heartbeat_count: u64,
+    pub last_heartbeat_ms: Option<u64>,
+    pub first_event_ms: Option<u64>,
+    pub first_data_ms: Option<u64>,
+    pub last_event_ms: Option<u64>,
+    pub max_gap_ms: Option<u64>,
+    /// One-based index of the event ending the longest interval.
+    pub max_gap_event: Option<u64>,
+    pub max_gap_at_ms: Option<u64>,
+    /// Only the most recent completed events. Counts and extrema cover the full stream.
+    pub timeline: VecDeque<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureRequest {
@@ -231,6 +256,8 @@ pub struct CaptureRequest {
     pub response_size: usize,
     #[serde(default)]
     pub streaming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_stats: Option<Box<SseStats>>,
     pub total_size: usize,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub ws_messages: VecDeque<WsFrame>,
@@ -324,6 +351,7 @@ impl Default for CaptureRequest {
             request_size: 0,
             response_size: 0,
             streaming: false,
+            sse_stats: None,
             total_size: 0,
             revision: 0,
             ws_messages: VecDeque::new(),
@@ -421,6 +449,12 @@ impl CaptureRequest {
         self.stored_bytes_with_parts(response_bytes, self.ws_bytes())
     }
 
+    pub(crate) fn sse_timeline_bytes(&self) -> i64 {
+        self.sse_stats
+            .as_ref()
+            .map_or(0, |stats| (stats.timeline.len() * size_of::<u64>()) as i64)
+    }
+
     fn stored_bytes_with_parts(&self, response_bytes: usize, ws_bytes: usize) -> i64 {
         let mut n = self.body_file_bytes;
         if self.req_body_file.is_none() {
@@ -432,7 +466,10 @@ impl CaptureRequest {
         }
         n = n.saturating_add(response_bytes);
         n = n.saturating_add(ws_bytes);
-        i64::try_from(n).unwrap_or(i64::MAX).max(256)
+        i64::try_from(n)
+            .unwrap_or(i64::MAX)
+            .max(256)
+            .saturating_add(self.sse_timeline_bytes())
     }
 }
 
@@ -519,6 +556,8 @@ pub struct CapturePage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapturePartChunk {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_stats: Option<Box<SseStats>>,
     pub data: String,
     pub byte_offset: i64,
     pub total: i64,

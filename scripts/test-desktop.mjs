@@ -191,13 +191,29 @@ async function checkSniffHistory() {
       ...Array.from({length:129},(_,i)=>({index:i+6,type:1,fromClient:false,timestamp,size:1,text:'x',contentB64:'eA=='})),
     ],
   }
+  const sseBody = Buffer.from(': ping\r\ndata:\r\n\r\ndata: 第二条\n\ndata: 第三条\n\n')
+  const stream = {
+    id:'offline-sse',seq:3,timestamp,method:'GET',host:'events.example.invalid',path:'/stream',
+    url:'https://events.example.invalid/stream',scheme:'https',protocol:'SSE',httpVersion:'HTTP2',
+    statusCode:200,duration:127,requestSize:0,responseSize:sseBody.length,totalSize:sseBody.length,
+    contentType:'text/event-stream',responseHeaders:{'Content-Type':'text/event-stream'},
+    timings:{blocked:1,reused:true,send:0,wait:4,receive:122,firstBody:7,upstreamVersion:'HTTP/2'},
+    respBodyB64:sseBody.toString('base64'),
+    sseStats:{
+      headersMs:5,firstByteMs:7,lastActivityMs:120,encoded:false,eventCount:3,heartbeatCount:1,
+      lastHeartbeatMs:7,firstEventMs:10,firstDataMs:100,lastEventMs:120,
+      maxGapMs:90,maxGapEvent:2,maxGapAtMs:100,timeline:[10,100,120],
+    },
+  }
   const file = join(run,'history.json')
-  const save = sessions => writeFile(file,JSON.stringify({exportSchema:'mercury-sniff-sessions',version:3,seqCounter:2,sessions}))
+  const save = sessions => writeFile(file,JSON.stringify({exportSchema:'mercury-sniff-sessions',version:3,seqCounter:3,sessions}))
   const before = await invoke('GetCaptureStatus')
   assert.equal(before.running,false)
-  await save([http,socket])
+  await save([http,socket,stream])
   await invoke('ImportSniffSessionsPath',file)
   const first = await invoke('GetCapturePage',0,20,'')
+  assert.equal(first.items.length,3)
+  assert.ok(first.items.every(row=>!row.sseStats && !row.ruleTrace))
   assert.ok(first.revision > before.revision)
   const gap = await invoke('GetCaptureChanges',before.revision,1)
   assert.ok(gap.reset)
@@ -234,10 +250,10 @@ async function checkSniffHistory() {
     await invoke(redacted ? 'ExportRedactedSniffHARToPath' : 'ExportSniffHARToPath',path)
     const data = await readFile(path,'utf8')
     const rows = JSON.parse(data).log.entries
-    assert.equal(rows.length,2)
-    const entry = rows.find(row=>row.response.status===200)
+    assert.equal(rows.length,3)
+    const entry = rows.find(row=>row.request.method==='POST')
     assert.deepEqual(entry.timings,timings)
-    assert.ok(!data.includes('ruleTrace'))
+    assert.ok(!data.includes('ruleTrace') && !data.includes('sseStats'))
     if (redacted) assert.ok(!data.includes(http.host) && !data.includes('/preview'))
     else assert.ok(entry.request._truncated && entry.response.content._decodeFailed)
   }
@@ -245,7 +261,7 @@ async function checkSniffHistory() {
   const view = page.locator('.sniff-proxy')
   const health = await invoke('GetCaptureHealth',8888)
   assert.equal(health.running,false)
-  assert.equal(health.historyCount,2)
+  assert.equal(health.historyCount,3)
   assert.ok(!JSON.stringify(health).includes(http.host))
   await page.getByRole('button',{name:'抓包诊断',exact:true}).click()
   const panel = page.locator('.sniff-health-panel')
@@ -324,6 +340,18 @@ async function checkSniffHistory() {
   }
   await page.keyboard.press('Escape')
   await search.waitFor({state:'hidden'})
+  await view.locator('.url-cell-text').filter({hasText:stream.host}).first().click()
+  const timeline = view.locator('.sse-timeline')
+  await timeline.locator('.sse-event[data-event-number="3"]').waitFor()
+  assert.match(await timeline.locator('.sse-metrics').innerText(),/首次非空数据\s*100ms/)
+  assert.match(await timeline.locator('.sse-metrics').innerText(),/心跳注释\s*1/)
+  assert.equal(await timeline.locator('.sse-pause').count(),0)
+  assert.match(await timeline.locator('.sse-jump').innerText(),/90ms.*#2/)
+  await timeline.locator('.sse-jump').click()
+  await timeline.locator('.sse-event[data-event-number="2"].is-target').getByText('第二条',{exact:true}).waitFor()
+  await tab('耗时').click()
+  await timing.getByText('复用连接',{exact:true}).waitFor()
+  assert.match(await timing.locator('.timing-markers').innerText(),/5 ms[\s\S]+7 ms/)
   console.log('Sniff rollback, revisions, HAR, body previews and WebSocket pages OK')
 }
 

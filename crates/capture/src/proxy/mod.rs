@@ -2,6 +2,7 @@ mod body;
 mod health;
 mod prefix;
 pub(crate) mod session;
+mod sse;
 mod trust;
 use body::{CapturedBody, Prepared, Sample};
 use prefix::looks_like_http_method;
@@ -1648,6 +1649,7 @@ impl CaptureManager {
             }
         };
 
+        let headers_ms = started.elapsed().as_millis() as u64;
         let mut timing = upstream_resp
             .extensions_mut()
             .remove::<upstream::ExchangeTiming>();
@@ -1858,6 +1860,19 @@ impl CaptureManager {
             rule_trace,
         );
         cap.timings = timing.map(|t| t.phases(started, duration));
+        if is_sse {
+            let encoded = original_resp_headers
+                .get_all(http::header::CONTENT_ENCODING)
+                .iter()
+                .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"));
+            cap.sse_stats = Some(Box::new(crate::types::SseStats {
+                headers_ms: cap
+                    .timings
+                    .map_or(headers_ms, |t| (duration - t.receive) as u64),
+                encoded,
+                ..Default::default()
+            }));
+        }
         let mut response = if let Some(stream) = stream {
             cap.streaming = true;
             Response::new(self.stream_response(
@@ -1939,11 +1954,15 @@ impl CaptureManager {
             let id = cap.id.clone();
             let seq = cap.seq;
             let is_sse = cap.protocol == "SSE";
+            let mut observer = cap.sse_stats.clone().map(sse::Observer::new);
             let response_headers = cap.response_headers.clone();
             let mut error = String::new();
             // History owns the upload after admission. Do not retain a second
             // decoded copy (or its lease) for the lifetime of a response.
             let admitted = mgr.record_capture(cap).await;
+            if !admitted {
+                observer = None;
+            }
             let (upload, download) = budgets;
             drop(upload);
             let mut sample = Sample::new(download.as_ref().filter(|_| admitted));
@@ -1960,8 +1979,8 @@ impl CaptureManager {
                     },
                     _ = tokio::time::sleep_until(next_progress), if dirty => {
                         let prefix = is_sse.then_some(sample.bytes.as_slice());
-                        if let Some(summary) = mgr.store.update_progress(&id, started.elapsed().as_millis() as i64,
-                            sample.total, sample.total > sample.bytes.len(), prefix) {
+                        if let Some(summary) = mgr.store.update_stream_progress(&id, started.elapsed().as_millis() as i64,
+                            sample.total, sample.total > sample.bytes.len(), prefix, observer.as_ref().map(|o| o.stats.as_ref())) {
                             mgr.enqueue_summary(summary);
                             dirty = false;
                         }
@@ -1980,7 +1999,9 @@ impl CaptureManager {
                     }
                 };
                 if let Some(chunk) = frame.data_ref() {
-                    if !chunk.is_empty()
+                    if let Some(observer) = observer.as_mut() {
+                        observer.push(chunk, started.elapsed().as_millis() as u64);
+                    } else if !chunk.is_empty()
                         && let Some(t) = timing.as_mut()
                     {
                         t.observe_body();
@@ -2002,7 +2023,11 @@ impl CaptureManager {
                 return;
             }
             let duration = started.elapsed().as_millis() as i64;
-            let timings = timing.map(|t| t.phases(started, duration));
+            let mut timings = timing.map(|t| t.phases(started, duration));
+            // Use the same observation for the waterfall and the SSE timeline.
+            if let (Some(t), Some(o)) = (&mut timings, &observer) {
+                t.first_body = o.stats.first_byte_ms.map(|ms| ms as i64);
+            }
             // Keep tx alive until the final write so a completed response is visible
             // to export/search. Never reinsert a session deleted while in flight.
             drop(body);
@@ -2025,6 +2050,7 @@ impl CaptureManager {
                     cap.duration = duration;
                     cap.timings = timings;
                     cap.streaming = false;
+                    cap.sse_stats = observer.map(|o| o.stats);
                     cap.response_body_lazy = false;
                     cap.response_size = response.wire_size;
                     cap.total_size = cap.request_size.saturating_add(response.wire_size);

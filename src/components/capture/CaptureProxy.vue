@@ -140,7 +140,7 @@
                 :aria-selected="sideTab === 'sse'"
                 @click="sideTab = 'sse'"
               >
-                事件<span class="side-tab-count">{{ sseEvents.length }}</span>
+                事件<span class="side-tab-count">{{ sseCount }}</span>
               </button>
               <button
                 type="button"
@@ -194,31 +194,18 @@
                 :dissector-id="selected?.dissectorId || ''"
               />
 
-              <div v-else-if="sideTab === 'sse' && sseError" class="hex-flow-note">{{ sseError }}</div>
-              <DetailRows
+              <SseTimeline
                 v-else-if="sideTab === 'sse'"
                 :key="selected.id"
-                class="sse-events"
-                :count="sseEvents.length"
-                :row-height="74"
-                dynamic
-              >
-                <template #default="{ index }">
-                  <div class="sse-event">
-                    <div class="sse-event-head">
-                      <span>#{{ index + 1 }}</span>
-                      <span v-if="sseEvents[index].event" class="sse-event-name">{{ sseEvents[index].event }}</span>
-                      <span v-if="sseEvents[index].id" class="sse-event-id">id: {{ sseEvents[index].id }}</span>
-                    </div>
-                    <pre class="code-block">{{ sseEvents[index].data }}</pre>
-                  </div>
-                </template>
-                <template #empty>
-                  <div class="hex-flow-note">
-                    {{ detailLoading || sseBodyLoading ? '正在加载 SSE 数据…' : '暂无 SSE 事件' }}
-                  </div>
-                </template>
-              </DetailRows>
+                v-model:paused="ssePaused"
+                :session="selected"
+                :stats="sseStats"
+                :events="sseEvents"
+                :count="sseCount"
+                :discarded="sseDiscarded"
+                :loading="detailLoading || sseBodyLoading"
+                :error="sseError"
+              />
 
               <template v-else-if="sideTab === 'req'">
                 <HttpBodyReader v-if="reqTab === 'body'" :text="reqBodySource" v-model:mode="reqViewMode"
@@ -458,7 +445,7 @@ import { useSniffCompare } from '@/composables/sniff/useSniffCompare';
 import SniffCompareDialog from './SniffCompareDialog.vue';
 import { useSniffSearchNavigation } from '@/composables/sniff/useSniffSearchNavigation';
 import HistoryControls from '../HistoryControls.vue';
-import DetailRows from './DetailRows.vue';
+import SseTimeline from './SseTimeline.vue';
 import HttpDissectSidePanel from './HttpDissectSidePanel.vue';
 import SniffWaterfall from './SniffWaterfall.vue';
 import SniffRuleTrace from './SniffRuleTrace.vue';
@@ -635,6 +622,10 @@ const {
   isWsSession,
   isSseSession,
   sseEvents,
+  sseStats,
+  ssePaused,
+  sseCount,
+  sseDiscarded,
   sseBodyLoading,
   sseError,
   wsMessages,

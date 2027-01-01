@@ -105,6 +105,8 @@ struct PersistedSession {
     response_body_decode_failed: bool,
     #[serde(default)]
     streaming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sse_stats: Option<Box<crate::types::SseStats>>,
     status_code: i32,
     #[serde(default)]
     status_class: String,
@@ -624,6 +626,9 @@ impl CaptureStore {
         ws_frames::prepare_full(&mut req).ok()?;
         req.body_file_bytes = self.file_bytes(&req);
         req.stored_bytes = req.stored_bytes_with_ws(req.ws_retained_bytes);
+        if finalizing && !self.fits_budget(old_bytes, req.stored_bytes) {
+            drop_sse_timeline(&mut req);
+        }
         let over_quota = !self.fits_budget(old_bytes, req.stored_bytes);
         if finalizing {
             let st = self.sessions.read();
@@ -678,7 +683,10 @@ impl CaptureStore {
                 let summary = if finalizing {
                     let mut st = self.sessions.write();
                     let prev = st.by_id.get_mut(&req.id)?;
+                    let old = prev.stored_bytes;
                     finish_truncated(prev, &req);
+                    self.store_bytes
+                        .fetch_add(prev.stored_bytes - old, Ordering::Relaxed);
                     prev.revision = self.note_change(&prev.id);
                     Some(prev.to_summary())
                 } else {
@@ -742,6 +750,18 @@ impl CaptureStore {
         truncated: bool,
         preview: Option<&[u8]>,
     ) -> Option<CaptureSummary> {
+        self.update_stream_progress(id, duration, wire_bytes, truncated, preview, None)
+    }
+
+    pub(crate) fn update_stream_progress(
+        &self,
+        id: &str,
+        duration: i64,
+        wire_bytes: usize,
+        truncated: bool,
+        preview: Option<&[u8]>,
+        stats: Option<&crate::types::SseStats>,
+    ) -> Option<CaptureSummary> {
         // A progress tick is expendable. Do not stall a Tokio worker behind
         // SQLite, a history purge or a reader doing synchronous disk I/O.
         let _guard = self.writer.try_lock()?;
@@ -751,29 +771,56 @@ impl CaptureStore {
             return None;
         }
         let mut truncated = truncated;
+        let old = req.stored_bytes;
+        let mut retained = old - req.sse_timeline_bytes();
         if let Some(body) = preview
             && req.resp_body_file.is_none()
         {
+            // A snapshot ending inside a code point must not turn the entire
+            // text chunk into Latin-1. The wire byte count remains unchanged.
+            let body = if stats.is_some_and(|s| !s.encoded) {
+                complete_sse_prefix(body)
+            } else {
+                body
+            };
             let prefix = req.resp_body_raw.len();
             let delta = body.get(prefix..)?;
             if !delta.is_empty() {
-                let old = req.stored_bytes;
-                let retained = req.estimate_with_response(body.len());
-                if self.fits_budget(old, retained) {
+                let body_cost = req.estimate_with_response(body.len()) - req.sse_timeline_bytes();
+                if self.fits_budget(old, body_cost) {
                     req.resp_body_raw.extend_from_slice(delta);
                     if prefix < BODY_PREVIEW_LIMIT {
                         req.response_body = encode_body_preview(body);
                     }
                     req.response_body_lazy = body.len() > BODY_PREVIEW_LIMIT;
-                    req.stored_bytes = retained;
-                    self.store_bytes
-                        .fetch_add(req.stored_bytes - old, Ordering::Relaxed);
+                    retained = body_cost;
                 } else {
                     // The admitted prefix stays readable. A later tick may
                     // catch up if an older session is removed in the meantime.
                     truncated = true;
                 }
             }
+        }
+        if let Some(stats) = stats {
+            if let Some(t) = &mut req.timings {
+                t.first_body = stats.first_byte_ms.map(|ms| ms as i64);
+            }
+            req.sse_stats
+                .get_or_insert_with(Box::default)
+                .as_mut()
+                .clone_from(stats);
+        }
+        // Recorded times share the history budget, but never displace body bytes.
+        req.stored_bytes = retained.saturating_add(req.sse_timeline_bytes());
+        if !self.fits_budget(old, req.stored_bytes) {
+            drop_sse_timeline(req);
+        }
+        self.store_bytes
+            .fetch_add(req.stored_bytes - old, Ordering::Relaxed);
+        if let Some(t) = &mut req.timings {
+            t.receive = duration
+                .saturating_sub(req.duration.saturating_sub(t.receive))
+                .max(0);
         }
         req.duration = duration;
         req.response_size = wire_bytes;
@@ -1139,6 +1186,7 @@ impl CaptureStore {
                     String::from_utf8_lossy(&chunk).into_owned()
                 };
                 Ok(CapturePartChunk {
+                    sse_stats: if is_resp { req.sse_stats.clone() } else { None },
                     data,
                     byte_offset: next_off as i64,
                     total: total as i64,
@@ -1150,6 +1198,7 @@ impl CaptureStore {
                 let (chunk, total) = self.read_body_range(req, is_resp, offset_u64, limit)?;
                 let next_off = offset_u64 + chunk.len() as u64;
                 Ok(CapturePartChunk {
+                    sse_stats: None,
                     data: hex::encode(&chunk),
                     byte_offset: next_off as i64,
                     total: total as i64,
@@ -1180,6 +1229,7 @@ impl CaptureStore {
                 let total = prefix_len + body_total;
                 if offset_u64 >= total {
                     return Ok(CapturePartChunk {
+                        sse_stats: None,
                         data: String::new(),
                         byte_offset: total as i64,
                         total: total as i64,
@@ -1206,6 +1256,7 @@ impl CaptureStore {
                     latin1_preview(&out)
                 };
                 Ok(CapturePartChunk {
+                    sse_stats: None,
                     data,
                     byte_offset: next_off as i64,
                     total: total as i64,
@@ -1230,6 +1281,7 @@ impl CaptureStore {
                 let total = raw.len() as u64;
                 if offset_u64 >= total {
                     return Ok(CapturePartChunk {
+                        sse_stats: None,
                         data: String::new(),
                         byte_offset: total as i64,
                         total: total as i64,
@@ -1239,6 +1291,7 @@ impl CaptureStore {
                 let start = offset_u64 as usize;
                 let end = (start + limit).min(raw.len());
                 Ok(CapturePartChunk {
+                    sse_stats: None,
                     data: hex::encode(&raw[start..end]),
                     byte_offset: end as i64,
                     total: total as i64,
@@ -1772,6 +1825,7 @@ impl CaptureStore {
             request_body_decode_failed: include_bodies && req.request_body_decode_failed,
             response_body_decode_failed: include_bodies && req.response_body_decode_failed,
             streaming: req.streaming,
+            sse_stats: req.sse_stats.clone(),
             status_code: req.status_code,
             status_class: req.status_class.clone(),
             content_type: req.content_type.clone(),
@@ -1815,9 +1869,19 @@ impl CaptureStore {
 
     fn restore_persisted_session(
         &self,
-        ps: PersistedSession,
+        mut ps: PersistedSession,
         source: SessionSource,
     ) -> Result<CaptureRequest, String> {
+        if let Some(stats) = ps.sse_stats.as_mut() {
+            let excess = stats
+                .timeline
+                .len()
+                .saturating_sub(crate::types::SSE_TIMELINE_LIMIT);
+            if excess > 0 {
+                stats.timeline.drain(..excess);
+                stats.timeline.shrink_to_fit();
+            }
+        }
         if source == SessionSource::Snapshot
             && (ps.request_body_on_disk
                 || ps.response_body_on_disk
@@ -1909,6 +1973,7 @@ impl CaptureStore {
             request_body_decode_failed: ps.request_body_decode_failed,
             response_body_decode_failed: ps.response_body_decode_failed,
             streaming: false,
+            sse_stats: ps.sse_stats,
             status_code: ps.status_code,
             status_class: if ps.status_class.is_empty() {
                 status_class(ps.status_code)
@@ -1958,8 +2023,20 @@ impl CaptureStore {
     }
 }
 
+fn drop_sse_timeline(req: &mut CaptureRequest) {
+    req.stored_bytes -= req.sse_timeline_bytes();
+    if let Some(stats) = req.sse_stats.as_mut() {
+        stats.timeline = VecDeque::new();
+    }
+}
+
 fn finish_truncated(retained: &mut CaptureRequest, completed: &CaptureRequest) {
     retained.streaming = false;
+    drop_sse_timeline(retained);
+    retained.sse_stats.clone_from(&completed.sse_stats);
+    if let Some(stats) = retained.sse_stats.as_mut() {
+        stats.timeline = VecDeque::new();
+    }
     retained.response_body_truncated = true;
     retained.response_size = completed.response_size;
     retained.total_size = retained
@@ -2051,6 +2128,17 @@ fn http_proto_label(http_version: &str) -> &'static str {
     } else {
         "HTTP/1.1"
     }
+}
+
+fn complete_sse_prefix(bytes: &[u8]) -> &[u8] {
+    let tail = &bytes[bytes.len().saturating_sub(4)..];
+    if let Some(start) = tail.iter().rposition(|b| b & 0xc0 != 0x80)
+        && let Err(err) = std::str::from_utf8(&tail[start..])
+        && err.error_len().is_none()
+    {
+        return &bytes[..bytes.len() - tail.len() + start];
+    }
+    bytes
 }
 
 fn trim_incomplete_utf8(bytes: &mut Vec<u8>) {
@@ -2250,6 +2338,41 @@ mod tests {
     }
 
     #[test]
+    fn sse_snapshot_and_metadata_only_reopen_do_not_restore_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(dir.path().into());
+        let store = CaptureStore::open(ctx.clone());
+        let path = dir.path().join("sse.json");
+        let mut session = request("sse", 0);
+        session.protocol = "SSE".into();
+        session.response_body = "id: private-event\ndata: private-message\n\n".into();
+        session.resp_body_raw = session.response_body.as_bytes().to_vec();
+        session.response_size = session.resp_body_raw.len();
+        let stats = Some(Box::new(crate::types::SseStats {
+            first_event_ms: Some(0),
+            event_count: 1,
+            timeline: VecDeque::from([0]),
+            ..Default::default()
+        }));
+        session.sse_stats = stats.clone();
+        store.upsert(session).unwrap();
+        store.write_snapshot_to_file(&path, None).unwrap();
+        store.read_snapshot_from_file(&path).unwrap();
+        let detail = store.get_detail("sse").unwrap();
+        assert_eq!(detail.sse_stats, stats);
+        assert!(detail.response_body.contains("private-message"));
+        store.set_persist_bodies(false).unwrap();
+        let saved = persisted(&store, "sse");
+        assert_eq!(saved.sse_stats, stats);
+        assert!(saved.resp_body_b64.is_empty());
+        assert!(!serde_json::to_string(&saved).unwrap().contains("private-"));
+        drop(store);
+        let restored = CaptureStore::open(ctx).get_detail("sse").unwrap();
+        assert_eq!(restored.sse_stats, stats);
+        assert!(restored.response_body.is_empty());
+    }
+
+    #[test]
     fn snapshot_import_old_schema_roundtrip_respects_body_policy() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Context::new(dir.path().into());
@@ -2268,6 +2391,7 @@ mod tests {
                 "rows":[{"line":1,"action":"block","result":"matched"}]}
         });
         first.rule_trace = Some(serde_json::from_value(trace.clone()).unwrap());
+        assert!(first.sse_stats.is_none());
         assert!(!first.request_body_decoded && !first.response_body_decoded);
         let timings = Some(crate::types::CaptureTimings {
             wait: 10,
@@ -2573,6 +2697,50 @@ mod tests {
             store.read_body_bytes("capture", true, 0, 1).unwrap().1,
             retained as u64
         );
+    }
+
+    #[test]
+    fn sse_timeline_shares_the_quota_without_displacing_body_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let mut req = request("sse", 0);
+        req.streaming = true;
+        req.protocol = "SSE".into();
+        let seq = store.upsert(req).unwrap().seq;
+        let stats = crate::types::SseStats {
+            event_count: 32,
+            timeline: VecDeque::from([10; 32]),
+            ..Default::default()
+        };
+        let body = b"data:a\n\n".repeat(64);
+        store
+            .update_stream_progress("sse", 10, 256, false, Some(&body[..256]), Some(&stats))
+            .unwrap();
+        assert_eq!(store.store_bytes(), 512);
+        store
+            .store_bytes
+            .store(MAX_CAPTURE_STORE_BYTES, Ordering::Relaxed);
+        store
+            .update_stream_progress("sse", 20, body.len(), false, Some(&body), Some(&stats))
+            .unwrap();
+        assert_eq!(store.store_bytes(), MAX_CAPTURE_STORE_BYTES);
+        let live = store.get_detail("sse").unwrap();
+        assert!(live.sse_stats.unwrap().timeline.is_empty());
+        assert!(!live.response_body_truncated);
+        store
+            .finish_stream("sse", seq, |req| {
+                req.resp_body_raw = body.clone();
+                req.sse_stats = Some(Box::new(stats));
+            })
+            .unwrap();
+        let done = store.get_detail("sse").unwrap();
+        assert_eq!(done.sse_stats.unwrap().event_count, 32);
+        assert!(!done.response_body_truncated);
+        assert_eq!(
+            store.read_body_bytes("sse", true, 0, body.len()).unwrap().0,
+            body
+        );
+        assert_eq!(store.store_bytes(), MAX_CAPTURE_STORE_BYTES);
     }
 
     #[test]

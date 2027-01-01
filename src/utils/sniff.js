@@ -221,25 +221,28 @@ export function hexToLatin1Preview(hex) {
   return out;
 }
 
-/** 把 SSE body 拆成事件列表（前端展示用） */
+/** SSE 只剥去冒号后的第一个空格。空 data 也是可派发事件。 */
+export function parseSseBlock(raw) {
+  let event = '';
+  let id = '';
+  const data = [];
+  for (const line of raw.split('\n')) {
+    if (line.startsWith('event:')) event = line.slice(6).trim();
+    else if (line.startsWith('id:')) id = line.slice(3).trim();
+    else if (line === 'data') data.push('');
+    else if (line.startsWith('data:')) data.push(line.slice(line[5] === ' ' ? 6 : 5));
+  }
+  return event || id || data.length
+    ? { event, id, data: data.join('\n'), hasData: Boolean(data.length) }
+    : null;
+}
+
 export function parseSseEvents(text) {
-  const src = String(text || '').replace(/\r\n/g, '\n');
-  if (!src.trim()) return [];
-  return src
-    .split('\n\n')
-    .filter((chunk) => chunk.trim())
-    .map((chunk, index) => {
-      let event = '';
-      let id = '';
-      const data = [];
-      for (const line of chunk.split('\n')) {
-        if (line.startsWith('event:')) event = line.slice(6).trim();
-        else if (line.startsWith('id:')) id = line.slice(3).trim();
-        else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
-      }
-      return { index, event, id, data: data.join('\n'), raw: chunk };
-    })
-    .filter((ev) => ev.event || ev.id || ev.data);
+  return String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+    .split('\n\n').flatMap((raw, index) => {
+      const block = parseSseBlock(raw);
+      return block ? [{ index, ...block, raw }] : [];
+    });
 }
 
 /** 从 HTTP 原始报文中取出 body（与「原始」页乱码同源） */

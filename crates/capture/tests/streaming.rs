@@ -597,6 +597,90 @@ async fn oversized_decoded_body_preserves_gzip_bytes_including_tail() {
 }
 
 #[tokio::test]
+async fn sse_measures_received_events_across_progress_and_completion() {
+    let f = Fixture::new().await;
+    let first = ": ping\r\ndata:\r\n\r\ndata: ";
+    let end = "你好\r\n\r\n";
+    let (resume, ready) = oneshot::channel();
+    let backend = async {
+        let (mut origin, _) = f.accept().await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: {}\r\n\r\n",
+            first.len() + end.len()
+        );
+        origin.write_all(head.as_bytes()).await.unwrap();
+        origin.write_all(first.as_bytes()).await.unwrap();
+        origin.write_all(&end.as_bytes()[..1]).await.unwrap();
+        ready.await.unwrap();
+        origin.write_all(&end.as_bytes()[1..]).await.unwrap();
+    };
+    let consumer = async {
+        let mut response = f.client().get(f.url("/stream")).send().await.unwrap();
+        let mut bytes = Vec::new();
+        while bytes.len() <= first.len() {
+            bytes.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+        }
+        let id = loop {
+            if let [entry] = f.service.proxy.get_captures().as_slice()
+                && entry.response_size == first.len() + 1
+            {
+                assert!(entry.streaming);
+                break entry.id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let prefix = f
+            .service
+            .proxy
+            .store
+            .get_part_chunk(&id, "resp-body", 0, 0, 1024)
+            .unwrap();
+        assert_eq!(prefix.data, first);
+        let live = prefix.sse_stats.unwrap();
+        assert_eq!(live.heartbeat_count, 1);
+        assert_eq!(live.event_count, 1);
+        assert_eq!(live.first_data_ms, None);
+        assert!(live.first_byte_ms.unwrap() >= live.headers_ms);
+        assert!(live.first_event_ms >= live.first_byte_ms);
+        let streaming = f.service.proxy.get_detail(&id).unwrap();
+        let progress = streaming.timings.unwrap();
+        assert_eq!(progress.first_body, live.first_byte_ms.map(|ms| ms as i64));
+        assert_eq!(
+            streaming.duration - progress.receive,
+            live.headers_ms as i64
+        );
+        resume.send(()).unwrap();
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(bytes, format!("{first}{end}").as_bytes());
+        let tail = f
+            .service
+            .proxy
+            .store
+            .get_part_chunk(&id, "resp-body", 0, prefix.byte_offset, 1024)
+            .unwrap();
+        assert_eq!(tail.data, end);
+        let detail = f.service.proxy.get_detail(&id).unwrap();
+        assert!(!detail.streaming);
+        assert_eq!(tail.sse_stats, detail.sse_stats);
+        let stats = detail.sse_stats.unwrap();
+        let timing = detail.timings.unwrap();
+        assert_eq!(timing.first_body, progress.first_body);
+        assert_eq!(detail.duration - timing.receive, stats.headers_ms as i64);
+        assert_eq!(stats.event_count, 2);
+        assert_eq!(stats.first_event_ms, live.first_event_ms);
+        assert_eq!(stats.first_data_ms, stats.last_event_ms);
+        assert_eq!(stats.max_gap_event, Some(2));
+        assert!(stats.max_gap_ms.unwrap() > 0);
+    };
+    timeout(LIMIT, async { tokio::join!(backend, consumer) })
+        .await
+        .unwrap();
+    f.service.proxy.stop_and_wait().await.unwrap();
+}
+
+#[tokio::test]
 async fn idle_sse_publishes_first_event_and_stop_releases_both_connections() {
     let f = Fixture::new().await;
     let port = f.service.proxy.port();
@@ -654,6 +738,9 @@ async fn idle_sse_publishes_first_event_and_stop_releases_both_connections() {
     assert_eq!(final_entries.len(), 1);
     assert!(!final_entries[0].streaming);
     assert_eq!(final_entries[0].response_size, EVENT.len());
+    let ended = f.service.proxy.get_detail(&final_entries[0].id).unwrap();
+    assert_eq!(ended.sse_stats.unwrap().event_count, 1);
+    assert!(!ended.error.is_empty());
     let read = timeout(Duration::from_secs(2), origin.read(&mut [0]))
         .await
         .expect("origin remained connected");

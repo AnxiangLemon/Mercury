@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { createRowLayout } from '@/utils/detailRows';
 
 const props = defineProps({
@@ -46,6 +46,15 @@ function onScroll() {
   // keep-alive 停用期间清理缓存会使浏览器将滚动条归零，恢复后仍回到原位置。
   if (props.count && el?.clientHeight) scroll.value = el.scrollTop;
 }
+
+async function scrollToIndex(index) {
+  if (!viewport.value || index < 0 || index >= props.count) return;
+  viewport.value.scrollTop = layout.top(index);
+  onScroll();
+  await nextTick();
+  viewport.value?.querySelector(`[data-index="${index}"]`)?.scrollIntoView({ block: 'nearest' });
+}
+defineExpose({ scrollToIndex });
 </script>
 
 <template>
