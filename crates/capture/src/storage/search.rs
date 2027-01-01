@@ -1,5 +1,6 @@
 use crate::storage::CaptureStore;
 use crate::types::CaptureRequest;
+use chrono::{DateTime, Utc};
 use regex::bytes::Regex as BytesRegex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -39,6 +40,9 @@ pub struct SearchMatch {
 pub struct SearchHit {
     pub id: String,
     pub seq: i64,
+    /// Imported snapshots can reuse both the session ID and its sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<DateTime<Utc>>,
     pub method: String,
     pub url: String,
     pub status_code: i32,
@@ -264,6 +268,7 @@ pub fn search_captures(
             result.hits.push(SearchHit {
                 id: req.id,
                 seq: req.seq,
+                timestamp: Some(req.timestamp),
                 method: req.method,
                 url: req.url,
                 status_code: req.status_code,
@@ -506,6 +511,31 @@ fn build_match(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn search_carries_the_same_timestamp_as_the_session_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(mercury_core::Context::new(dir.path().into()));
+        let summary = store
+            .upsert(CaptureRequest {
+                id: "snapshot".into(),
+                seq: 17,
+                timestamp: "2026-01-01T00:00:00.123456789Z".parse().unwrap(),
+                url: "https://capture.invalid/ABC".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let query = SearchQuery {
+            query: "ABC".into(),
+            scopes: vec!["url".into()],
+            ..Default::default()
+        };
+        let result = search_captures(&store, &query, &CancellationToken::new()).unwrap();
+        let mut hit = serde_json::to_value(&result.hits[0]).unwrap();
+        assert_eq!(hit["timestamp"], serde_json::json!(summary.timestamp));
+        hit.as_object_mut().unwrap().remove("timestamp");
+        assert!(serde_json::from_value::<SearchHit>(hit).is_ok());
+    }
 
     fn compressed(encoding: &str, input: &[u8]) -> Vec<u8> {
         use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};

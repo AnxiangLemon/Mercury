@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { compileScript, parse } from 'vue/compiler-sfc'
 import { loadModule } from './load-module.mjs'
 
 const ui = await loadModule([
@@ -261,6 +263,40 @@ test('列表命中后 ID 被复用，先核对原始详情，再合并摘要，�
     assert.equal(p.searchPosition.value.range, undefined)
     assert.equal(p.selected.value, null)
   }
+})
+
+test('搜索弹窗保留命中时间戳，快照替换后即使 ID 和序号相同也不误跳，兼容旧结果', async t => {
+  const file = 'components/capture/SniffSearchDialog.vue'
+  const source = await readFile(new URL('../src/' + file, import.meta.url), 'utf8')
+  const script = compileScript(parse(source, { filename: file }).descriptor, { id: 'search', genDefaultAs: 'Dialog' })
+  const { Dialog, createRenderer, h } = await loadModule([file, 'desktop/api.js'], {
+    [file]: script.content + '\nexport { Dialog }',
+    'desktop/api.js': "export { createRenderer, h } from 'vue'; export const SearchSniffSessions = () => ({}); export const CancelSniffSearch = () => {}",
+  })
+  const original = { ...row('snapshot', 17), timestamp: '2026-01-01T00:00:00Z', requestBody: 'ABC: original' }
+  const p = await setup(t, [original])
+  let dialog, opening
+  const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode() {}, nextSibling() {} })
+  const component = { ...Dialog, setup(props, context) { dialog = Dialog.setup(props, context); return () => null } }
+  const app = renderer.createApp({ render: () => h(component, {
+    modelValue: true, onSelect: value => { opening = p.openSearchMatch(value) },
+  }) })
+  app.mount({})
+  t.after(() => app.unmount())
+  dialog.hits.value = [{ ...original, matches: [match('reqBody', '', 'ABC')] }]
+  const [retained] = dialog.hits.value
+  ui.clearSniffSessions()
+  const newer = { ...original, timestamp: '2027-01-01T00:00:00Z', requestBody: 'ABC: replaced' }
+  mock.page = () => ({ items: [newer], hasMore: false })
+  mock.detail = () => ({ ...newer })
+  await ui.loadSniffSessionsFromBackend()
+  dialog.pick(retained, retained.matches[0], {})
+  await opening
+  assert.equal(p.selected.value, null)
+  assert.match(p.searchPosition.value.message, /替换/)
+  dialog.pick({ ...retained, timestamp: undefined }, retained.matches[0], {})
+  await opening
+  assert.deepEqual(p.searchPosition.value.range, { start: 0, end: 3 })
 })
 
 test('按摘要键跳转时核对时间戳，普通打开不受搜索校验影响，取消后不关闭新选区', async t => {

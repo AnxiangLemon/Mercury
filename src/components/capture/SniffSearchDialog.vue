@@ -50,6 +50,7 @@
 <script setup>
 import { ref } from 'vue'
 import * as GoApp from '@/desktop/api'
+import { sniffSessionKey } from '@/utils/sniffTraffic'
 
 const open = defineModel({ type: Boolean, default: false })
 const emit = defineEmits(['select'])
@@ -124,7 +125,7 @@ function pick(hit, match, event) {
   if (!match) return
   previousButton = event.currentTarget
   open.value = false
-  emit('select', { id: hit.id, seq: hit.seq, mode: resultMode, match, label: scopeLabel(match) })
+  emit('select', { ...sniffSessionKey(hit), mode: resultMode, match, label: scopeLabel(match) })
 }
 </script>
 
