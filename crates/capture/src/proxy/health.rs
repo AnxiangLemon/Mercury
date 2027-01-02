@@ -64,6 +64,7 @@ impl CaptureManager {
             "port": port,
             "listenerDetected": listener_detected,
             "systemProxyState": status.system_proxy_state,
+            "pacDetected": (!self.isolated).then(|| self.sysproxy.pac_enabled()).flatten(),
             "winHttpSyncLimited": status.win_http_sync_limited,
             "transparentMode": status.transparent_mode,
             "elevated": (!self.isolated).then(crate::process::is_elevated),

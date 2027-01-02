@@ -958,3 +958,84 @@ async fn edited_compressed_request_uses_decoded_body_and_new_length() {
     assert!(trace["response"]["elapsedUs"].is_u64());
     f.service.proxy.stop_and_wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn host_header_override_reaches_origin_while_map_remote_updates_default_host() {
+    let f = Fixture::new().await;
+    let mapped_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mapped_addr = mapped_origin.local_addr().unwrap();
+    f.service
+        .proxy
+        .save_settings(SniffSettings {
+            rules: vec![
+                Rule {
+                    id: "vhost".into(),
+                    enabled: true,
+                    match_expr: "/vhost".into(),
+                    action: "rewrite".into(),
+                    edits: vec![RuleEdit {
+                        target: "requestHeader".into(),
+                        op: "set".into(),
+                        name: "Host".into(),
+                        value: "virtual.example.invalid".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Rule {
+                    id: "remap".into(),
+                    enabled: true,
+                    match_expr: "/remap".into(),
+                    action: "mapRemote".into(),
+                    target: format!("http://{mapped_addr}/remapped"),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Explicit Host rewrite rule sends the overridden Host on the wire.
+    let backend_vhost = async {
+        let (mut conn, headers) = f.accept().await;
+        assert!(
+            headers.contains("\r\nhost: virtual.example.invalid\r\n"),
+            "{headers}"
+        );
+        conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (_, resp1) = timeout(LIMIT, async {
+        tokio::join!(backend_vhost, f.client().get(f.url("/vhost")).send())
+    })
+    .await
+    .unwrap();
+    assert_eq!(resp1.unwrap().status(), 204);
+
+    // 2. mapRemote without Host override updates Host on the wire and in captured headers.
+    let backend_remap = async {
+        let mut conn = BufReader::new(mapped_origin.accept().await.unwrap().0);
+        let headers = read_head(&mut conn).await;
+        assert!(
+            headers.contains(&format!("\r\nhost: {mapped_addr}\r\n")),
+            "{headers}"
+        );
+        conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (_, resp2) = timeout(LIMIT, async {
+        tokio::join!(backend_remap, f.client().get(f.url("/remap")).send())
+    })
+    .await
+    .unwrap();
+    assert_eq!(resp2.unwrap().status(), 204);
+
+    let captures = f.service.proxy.get_captures();
+    let d1 = f.service.proxy.get_detail(&captures[0].id).unwrap();
+    let d2 = f.service.proxy.get_detail(&captures[1].id).unwrap();
+    assert_eq!(d1.headers["Host"], "virtual.example.invalid");
+    assert_eq!(d2.headers["Host"], mapped_addr.to_string());
+    f.service.proxy.stop_and_wait().await.unwrap();
+}

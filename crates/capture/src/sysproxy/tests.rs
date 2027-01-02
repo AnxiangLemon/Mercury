@@ -297,3 +297,29 @@ fn manual_retry_clears_the_error_and_restores_the_original_snapshot() {
     assert_eq!(fake.read().unwrap(), original);
     assert!(!fake.journal.exists());
 }
+
+#[test]
+fn windows_normalized_bare_endpoint_stays_active_and_rolls_back_cleanly() {
+    let dir = tempdir().unwrap();
+    let original = Snapshot::default();
+    let fake = Fake::new(dir.path(), original.clone());
+    let manager = fake.manager();
+    manager.set_proxy("127.0.0.1", 8888).unwrap();
+    // Simulate Windows Settings UI rewriting "http=127.0.0.1:8888;https=127.0.0.1:8888" to "127.0.0.1:8888".
+    fake.settings.lock().server = Some("127.0.0.1:8888".into());
+    assert_eq!(manager.status().state, "active");
+    fake.settings.lock().bypass = Some("<local>".into());
+    let changed = manager.status();
+    assert_eq!(changed.state, "changed");
+    assert!(changed.message.contains("绕过列表"));
+    manager.restore().unwrap();
+    assert_eq!(manager.status().state, "inactive");
+    assert_eq!(
+        fake.read().unwrap(),
+        Snapshot {
+            enabled: None,
+            server: None,
+            bypass: Some("<local>".into()),
+        }
+    );
+}

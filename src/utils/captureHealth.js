@@ -42,6 +42,7 @@ function systemProxy(s) {
   switch (s.systemProxyState) {
     case 'active':
       if (!s.running) return error('监听已停止，系统代理仍由本应用接管，请检查恢复状态')
+      if (s.pacDetected) return error('已接管系统代理，但检测到系统 PAC 自动配置脚本，浏览器可能绕过本地代理')
       if (s.winHttpSyncLimited) return error('已接管系统代理，但 WinHTTP 同步受限，部分程序可能直连')
       return ok('已接管，地址和绕过列表与接管时一致。停止抓包时将尝试恢复')
     case 'recoveryPending':

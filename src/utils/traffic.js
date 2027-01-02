@@ -52,9 +52,18 @@ export function anonymousHar(rows) {
     if (!hosts.has(r.host)) hosts.set(r.host, 'site-' + (hosts.size + 1) + '.invalid')
     const httpVersion = versions.has(r.protocol) ? r.protocol : ''
     const timings = {}
+    let hasPhase = false
     for (const key of ['blocked', 'dns', 'connect', 'ssl', 'send', 'wait', 'receive']) {
       const ms = r.phases?.[key]
-      timings[key] = Number.isFinite(ms) && ms >= 0 ? ms : -1
+      const valid = Number.isFinite(ms) && ms >= 0
+      hasPhase ||= valid
+      timings[key] = valid ? ms : -1
+    }
+    if (!hasPhase) {
+      timings.send = 0
+      timings.wait = 0
+      timings.receive = 0
+      timings._mercuryUnattributed = Number.isFinite(r.ms) && r.ms >= 0 ? r.ms : 0
     }
     // Sniff displays the total transferred bytes. HAR content.size is response-only.
     const response = Object.hasOwn(r, 'responseBytes') ? r.responseBytes : r.bytes

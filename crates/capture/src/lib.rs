@@ -215,6 +215,10 @@ impl CaptureService {
                 d.on_nic_packet(conn_key, pkt);
             });
         }
+        {
+            let r = redir.clone();
+            proxy.set_external_draining(move || r.draining());
+        }
 
         Self {
             ctx,
@@ -231,8 +235,8 @@ impl CaptureService {
     /// Graceful shutdown: restore system proxy, stop WinDivert / Helper, stop NIC capture, flush DBs.
     pub fn shutdown(&self) {
         self.tasks.shutdown();
-        self.redir.stop();
-        self.proxy.stop_for_shutdown();
+        let redir_shutdown = self.redir.begin_shutdown();
+        self.proxy.stop_for_shutdown_with(redir_shutdown);
         let _ = self.nic.stop();
         self.dissect.stop_all("shutdown");
         if !self.isolated {
@@ -675,6 +679,7 @@ impl CaptureService {
                     .clone()
                     .try_lock_owned()
                     .map_err(|_| "代理正在切换或导入会话，请稍后重试".to_string())?;
+                self.redir.wait_until_stopped().await?;
                 self.proxy.wait_until_stopped().await?;
                 let path = path.to_owned();
                 let store = self.proxy.store.clone();

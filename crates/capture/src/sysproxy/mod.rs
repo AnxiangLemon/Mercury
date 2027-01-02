@@ -65,6 +65,22 @@ trait Backend: Send + Sync {
     fn winhttp(&self) -> Result<String, String> {
         Ok(String::new())
     }
+    fn auto_config(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+fn same_applied_server(actual: Option<&str>, applied: Option<&str>) -> bool {
+    if actual == applied {
+        return true;
+    }
+    let (Some(actual), Some(applied)) = (actual, applied) else {
+        return false;
+    };
+    applied
+        .strip_prefix("http=")
+        .and_then(|v| v.split_once(";https="))
+        .is_some_and(|(http, https)| !http.is_empty() && http == https && actual.trim() == http)
 }
 
 #[derive(Default)]
@@ -96,7 +112,9 @@ impl Change {
     fn rollback(&self, current: &Snapshot) -> Snapshot {
         // A different proxy is now in charge. In particular do not disable it
         // just because ProxyEnable is also 1.
-        if current.server != self.applied.server
+        let matches_applied =
+            same_applied_server(current.server.as_deref(), self.applied.server.as_deref());
+        if !matches_applied
             && (current.server != self.original.server || current.enabled != self.original.enabled)
         {
             return current.clone();
@@ -105,7 +123,7 @@ impl Change {
         if current.enabled == self.applied.enabled {
             next.enabled = self.original.enabled;
         }
-        if current.server == self.applied.server {
+        if matches_applied {
             next.server.clone_from(&self.original.server);
         }
         if current.bypass == self.applied.bypass {
@@ -201,13 +219,25 @@ impl SystemProxy {
             (Some(error), _, _) => ("recoveryPending", format!("系统代理恢复未完成，{error}")),
             (_, _, Err(error)) => ("unknown", format!("无法读取系统代理，{error}")),
             (_, None, _) => ("inactive", String::new()),
-            (_, Some(pending), Ok(actual)) if *actual == pending.change.applied => {
+            (_, Some(pending), Ok(actual))
+                if actual.enabled == pending.change.applied.enabled
+                    && same_applied_server(
+                        actual.server.as_deref(),
+                        pending.change.applied.server.as_deref(),
+                    )
+                    && actual.bypass == pending.change.applied.bypass =>
+            {
                 ("active", String::new())
             }
             (_, _, Ok(actual)) if actual.enabled.unwrap_or_default() == 0 => {
                 ("changed", "系统代理已被关闭".into())
             }
-            (_, Some(pending), Ok(actual)) if actual.server != pending.change.applied.server => {
+            (_, Some(pending), Ok(actual))
+                if !same_applied_server(
+                    actual.server.as_deref(),
+                    pending.change.applied.server.as_deref(),
+                ) =>
+            {
                 let expected = pending.change.applied.server.as_deref().unwrap_or_default();
                 ("changed", format!("系统代理地址已变更，预期为 {expected}"))
             }
@@ -222,6 +252,10 @@ impl SystemProxy {
 
     pub fn show_winhttp_proxy(&self) -> Result<String, String> {
         self.backend.winhttp()
+    }
+
+    pub fn pac_enabled(&self) -> Option<bool> {
+        self.backend.auto_config().ok()
     }
 
     fn lock_journal(&self) -> Result<Option<File>, String> {

@@ -44,6 +44,9 @@ test('诊断区分正常、停用、异常和证据不足，运行时按实际�
     assert.equal(rows({ systemProxyState }).系统代理.state, 'error')
   }
   assert.equal(rows({ winHttpSyncLimited: true }).系统代理.state, 'error')
+  assert.equal(rows({ pacDetected: true }).系统代理.state, 'error')
+  assert.match(rows({ pacDetected: true }).系统代理.detail, /PAC/)
+  assert.equal(rows({ pacDetected: false }).系统代理.state, 'ok')
 })
 
 test('透明抓包区分管理员和权限助手，识别未就绪和进程冲突', () => {

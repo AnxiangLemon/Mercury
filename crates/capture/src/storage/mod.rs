@@ -518,13 +518,18 @@ impl CaptureStore {
     }
 
     // Use a fresh file so a failed update never overwrites the committed body.
-    fn spill_body_file(&self, part: &str, data: &[u8]) -> Result<String, String> {
+    // Live traffic relies on the OS page cache (matching SQLite synchronous=NORMAL)
+    // to avoid per-response hardware fsync stalls; explicit imports sync to disk.
+    fn spill_body_file(&self, part: &str, data: &[u8], sync: bool) -> Result<String, String> {
         let name = format!("{}-{part}.bin", uuid::Uuid::new_v4().simple());
         let path = self.body_dir.join(&name);
         // The SQLite commit publishes this file. A crash before the commit
         // leaves a recognizable orphan, not a temporary file of unknown origin.
         let mut file = File::create_new(&path).map_err(|e| format!("创建正文文件失败：{e}"))?;
-        if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        let written = file
+            .write_all(data)
+            .and_then(|()| if sync { file.sync_all() } else { Ok(()) });
+        if let Err(e) = written {
             drop(file);
             let _ = fs::remove_file(path);
             return Err(format!("写入正文文件失败：{e}"));
@@ -552,12 +557,13 @@ impl CaptureStore {
         &self,
         req: &mut CaptureRequest,
         created: &mut Vec<String>,
+        sync: bool,
     ) -> Result<(), String> {
         if req.memory_only_bodies {
             return Ok(());
         }
         if req.req_body_file.is_none() && req.req_body_raw.len() > BODY_PREVIEW_LIMIT {
-            let file = self.spill_body_file("req", &req.req_body_raw)?;
+            let file = self.spill_body_file("req", &req.req_body_raw, sync)?;
             created.push(file.clone());
             req.request_body = encode_body_preview(&req.req_body_raw);
             req.request_body_binary = is_binary_body(&req.req_body_raw);
@@ -567,7 +573,7 @@ impl CaptureStore {
             req.req_body_raw = Vec::new();
         }
         if req.resp_body_file.is_none() && req.resp_body_raw.len() > BODY_PREVIEW_LIMIT {
-            let file = self.spill_body_file("resp", &req.resp_body_raw)?;
+            let file = self.spill_body_file("resp", &req.resp_body_raw, sync)?;
             created.push(file.clone());
             req.response_body = encode_body_preview(&req.resp_body_raw);
             req.response_body_binary = is_binary_body(&req.resp_body_raw);
@@ -748,7 +754,7 @@ impl CaptureStore {
 
         if self.writes_history() {
             let result = self.with_staged_bodies(|created| {
-                self.spill_large_bodies(&mut req, created)?;
+                self.spill_large_bodies(&mut req, created, false)?;
                 if pruned.is_empty() {
                     self.persist_one(
                         &req,
@@ -1534,7 +1540,7 @@ impl CaptureStore {
                     return Err("导入会话超过存储配额，原历史未更改".into());
                 }
                 req.memory_only_bodies = !policy.persist_bodies;
-                self.spill_large_bodies(&mut req, created)?;
+                self.spill_large_bodies(&mut req, created, true)?;
                 next.order.push(req.id.clone());
                 next.by_id.insert(req.id.clone(), req);
             }
@@ -1660,15 +1666,23 @@ impl CaptureStore {
                     budget -= body.len();
                     body
                 };
+                let has_encoding = |headers: &BTreeMap<String, String>| {
+                    headers.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("content-encoding")
+                            && !v.trim().eq_ignore_ascii_case("identity")
+                    })
+                };
                 if let Some(name) = req.req_body_file.take() {
                     req.req_body_raw = recover(name, &mut req.request_body_truncated);
-                    req.request_body_truncated |=
-                        !req.request_body_decoded && req.req_body_raw.len() < req.request_size;
+                    req.request_body_truncated |= !req.request_body_decoded
+                        && !has_encoding(&req.headers)
+                        && req.req_body_raw.len() < req.request_size;
                 }
                 if let Some(name) = req.resp_body_file.take() {
                     req.resp_body_raw = recover(name, &mut req.response_body_truncated);
-                    req.response_body_truncated |=
-                        !req.response_body_decoded && req.resp_body_raw.len() < req.response_size;
+                    req.response_body_truncated |= !req.response_body_decoded
+                        && !has_encoding(&req.response_headers)
+                        && req.resp_body_raw.len() < req.response_size;
                 }
                 req.body_file_bytes = 0;
                 req.stored_bytes = req.estimate_stored_bytes();
@@ -1876,9 +1890,13 @@ impl CaptureStore {
         drop(stmt);
         // Upgrade only legacy rows with embedded messages. Both representations
         // switch together, even if a write fails partway through the migration.
+        // Clear any stale ws_frames rows first so a downgrade-reupgrade roundtrip
+        // never hits a primary-key collision.
         if !legacy.is_empty() {
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             for id in legacy {
+                tx.execute("DELETE FROM ws_frames WHERE session_id = ?1", [&id])
+                    .map_err(|e| format!("清理旧版 WebSocket 消息失败：{e}"))?;
                 self.write_session(&tx, &st.by_id[&id], true)?;
             }
             tx.commit()
@@ -3463,5 +3481,68 @@ mod tests {
             assert_eq!(fs::read_dir(store.body_dir()).unwrap().count(), 0);
             assert_eq!(fs::read_to_string(&path).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn legacy_ws_migration_tolerates_preexisting_ws_frames_from_version_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(dir.path().into());
+        let store = CaptureStore::open(ctx.clone());
+        let path = dir.path().join("legacy.json");
+        fs::write(&path, legacy_snapshot().to_string()).unwrap();
+        store.read_snapshot_from_file(&path).unwrap();
+        // Simulate opening in 2.0.1 where detail_json regained inline wsMessages
+        // while ws_frames still held frame_index=1 for session "last".
+        let mut raw = persisted(&store, "last");
+        raw.ws_messages = vec![PersistedWsFrame {
+            index: 1,
+            frame_type: 1,
+            from_client: false,
+            timestamp: Utc::now(),
+            size: 7,
+            text: "updated".into(),
+            binary: false,
+            truncated: false,
+            content_b64: B64.encode(b"updated"),
+        }];
+        let detail_json = serde_json::to_vec(&raw).unwrap();
+        store
+            .db
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET detail_json = ?1 WHERE id = 'last'",
+                [detail_json],
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = CaptureStore::open(ctx);
+        assert!(reopened.history_load_error().is_empty());
+        let migrated = reopened.get_raw_session("last").unwrap();
+        assert_eq!(migrated.ws_messages.len(), 1);
+        assert_eq!(migrated.ws_messages[0].text, "updated");
+        assert!(persisted(&reopened, "last").ws_messages.is_empty());
+    }
+
+    #[test]
+    fn legacy_encoded_session_without_decoded_flag_is_not_marked_truncated_on_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CaptureStore::open(Context::new(dir.path().into()));
+        let len = 600 * 1024;
+        let mut req = request("legacy-gzip", len);
+        req.response_headers
+            .insert("Content-Encoding".into(), "gzip".into());
+        // Simulate 2.0.1 where decoded disk body was shorter than incompressible gzip wire size.
+        req.response_body_decoded = false;
+        req.response_size = len + 24;
+        req.total_size = req.response_size;
+        store.upsert(req).unwrap();
+        store.set_persist_bodies(false).unwrap();
+        let retained = store.get_raw_session("legacy-gzip").unwrap();
+        assert_eq!(retained.resp_body_raw.len(), len);
+        assert!(!retained.response_body_truncated);
     }
 }

@@ -83,6 +83,7 @@ enum Phase {
 struct Run {
     phase: Mutex<Phase>,
     session: Session,
+    runtime: Option<tokio::runtime::Handle>,
     cancelled: CancellationToken,
     startup_done: CancellationToken,
     complete: CancellationToken,
@@ -98,6 +99,13 @@ impl Run {
             Phase::Running { lease, .. } => Some(lease),
             _ => None,
         }
+    }
+
+    fn draining(&self) -> bool {
+        matches!(*self.phase.lock(), Phase::Stopping)
+            && (!self.startup_done.is_cancelled()
+                || !self.complete.is_cancelled()
+                || self.session.draining())
     }
 
     async fn drain(&self) -> Result<(), String> {
@@ -186,6 +194,7 @@ impl GlobalRedirectManager {
         let run = Arc::new(Run {
             phase: Mutex::new(Phase::Starting),
             session: Session::default(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             cancelled: CancellationToken::new(),
             startup_done: CancellationToken::new(),
             complete: CancellationToken::new(),
@@ -295,6 +304,41 @@ impl GlobalRedirectManager {
         let run = self.state.lock().clone();
         let lease = run.and_then(|s| s.stop());
         lease.is_some_and(|lease| lease.backend != Backend::Local)
+    }
+
+    pub fn draining(&self) -> bool {
+        self.state.lock().as_ref().is_some_and(|run| run.draining())
+    }
+
+    pub(crate) async fn wait_until_stopped(&self) -> Result<(), String> {
+        let Some(run) = self.state.lock().clone() else {
+            return Ok(());
+        };
+        if !matches!(*run.phase.lock(), Phase::Stopping) {
+            return Err("请先停止透明捕获再导入会话".into());
+        }
+        run.drain().await
+    }
+
+    pub(crate) fn begin_shutdown(&self) -> Option<crate::proxy::ShutdownTask> {
+        let run = self.state.lock().clone()?;
+        let lease = run.stop();
+        let runtime = run.runtime.clone();
+        Some((
+            runtime,
+            Box::pin(async move {
+                if lease.as_ref().is_some_and(|l| l.backend != Backend::Local) {
+                    tokio::task::spawn_blocking(move || drop(lease));
+                } else {
+                    drop(lease);
+                }
+                run.drain().await?;
+                if let Some(error) = run.stop_error.get() {
+                    return Err(error.clone());
+                }
+                Ok(())
+            }),
+        ))
     }
 
     pub async fn stop_and_wait(&self) -> Result<bool, String> {

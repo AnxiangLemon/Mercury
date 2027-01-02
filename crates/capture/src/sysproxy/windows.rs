@@ -245,4 +245,9 @@ impl Backend for WinInet {
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
+
+    fn auto_config(&self) -> Result<bool, String> {
+        let key = open_internet_settings(KEY_READ)?;
+        Ok(read_reg_string(key.0, "AutoConfigURL")?.is_some_and(|s| !s.trim().is_empty()))
+    }
 }

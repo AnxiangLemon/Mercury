@@ -20,6 +20,10 @@ test('HAR 摘要为每个站点分配临时编号，移除来源的全部私有�
   assert.notEqual(result.log.entries[0].request.url, result.log.entries[2].request.url)
   assert.equal(result.log.entries[0].response.status, 200)
   assert.equal(result.log.entries[0].time, 5.3)
+  assert.deepEqual(result.log.entries[0].timings, {
+    blocked: -1, dns: -1, connect: -1, ssl: -1,
+    send: 0, wait: 0, receive: 0, _mercuryUnattributed: 5.3,
+  })
   assert.equal(result.log.entries[2].request.method, 'OTHER')
 })
 test('HAR 摘要保留数值大小和各阶段实际耗时，不补造缺失的测量', () => {

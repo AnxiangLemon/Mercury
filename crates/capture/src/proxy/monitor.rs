@@ -175,12 +175,8 @@ impl CaptureManager {
         let m = &self.monitor;
         // Pair the run counters with the listener epoch. Hold no locks across
         // filesystem calls or serialization. Byte totals span listener runs.
-        let session = self.session.lock();
+        let session = self.session.lock().clone();
         let running = self.is_running();
-        let draining = !running
-            && session
-                .as_ref()
-                .is_some_and(super::session::Session::draining);
         let epoch = self.epoch();
         let request_count = self.request_count.load(Relaxed);
         let rejected = m.rejected.load(Relaxed);
@@ -188,7 +184,7 @@ impl CaptureManager {
         let sample_ms = ORIGIN.elapsed().as_millis() as u64;
         let upload = m.upload.load(Relaxed);
         let download = m.download.load(Relaxed);
-        drop(session);
+        let draining = !running && self.has_draining_work(session.as_ref());
         json!({
             "running": running,
             "draining": draining,

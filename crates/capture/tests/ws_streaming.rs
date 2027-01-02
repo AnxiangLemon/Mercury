@@ -158,3 +158,191 @@ async fn synchronous_desktop_shutdown_flushes_the_last_partial_batch() {
     .await
     .unwrap();
 }
+
+fn deflate_msg(comp: &mut flate2::Compress, text: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; text.len() + 64];
+    let before = comp.total_out();
+    comp.compress(text, &mut out, flate2::FlushCompress::Sync)
+        .unwrap();
+    let len = (comp.total_out() - before) as usize;
+    out.truncate(len);
+    assert!(out.ends_with(&[0x00, 0x00, 0xff, 0xff]));
+    out.truncate(out.len() - 4);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permessage_deflate_decodes_sliding_window_messages_without_changing_the_wire() {
+    timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let service = CaptureService::isolated(Context::new(dir.path().into()));
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        service
+            .proxy
+            .start("127.0.0.1", port, false, true)
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!(
+            "GET http://{addr}/deflate HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let (mut server, _) = origin.accept().await.unwrap();
+        assert!(
+            read_header(&mut server)
+                .await
+                .contains("permessage-deflate")
+        );
+        server
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        assert!(
+            read_header(&mut client)
+                .await
+                .contains("permessage-deflate")
+        );
+
+        // Two server messages sharing one LZ77 sliding window (context takeover).
+        let mut s_comp = flate2::Compress::new(flate2::Compression::fast(), false);
+        let msg1 = deflate_msg(&mut s_comp, b"{\"event\":\"greeting\",\"payload\":\"hellohello\"}");
+        let msg2 = deflate_msg(&mut s_comp, b"{\"event\":\"greeting\",\"payload\":\"hellohello!\"}");
+        let mut frame1 = vec![0xc1, msg1.len() as u8]; // FIN + RSV1 + Text
+        frame1.extend_from_slice(&msg1);
+        send(&mut server, &mut client, &frame1).await;
+
+        // Second server message split across two fragments (RSV1 only on first fragment).
+        let split = msg2.len() / 2;
+        let mut frag_a = vec![0x41, split as u8]; // RSV1 + Text, FIN=0
+        frag_a.extend_from_slice(&msg2[..split]);
+        let mut frag_b = vec![0x80, (msg2.len() - split) as u8]; // FIN + Continuation
+        frag_b.extend_from_slice(&msg2[split..]);
+        send(&mut server, &mut client, &frag_a).await;
+        send(&mut server, &mut client, &frag_b).await;
+
+        // Masked client compressed message.
+        let mut c_comp = flate2::Compress::new(flate2::Compression::fast(), false);
+        let c_raw = deflate_msg(&mut c_comp, b"client-compressed-search-needle");
+        let mask = [0x12, 0x34, 0x56, 0x78];
+        let mut c_frame = vec![0xc1, 0x80 | (c_raw.len() as u8)];
+        c_frame.extend_from_slice(&mask);
+        c_frame.extend(
+            c_raw
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ mask[i & 3]),
+        );
+        send(&mut client, &mut server, &c_frame).await;
+
+        service.proxy.stop_and_wait().await.unwrap();
+        let summary = service.proxy.get_captures().pop().unwrap();
+        assert_eq!(summary.request_size, c_raw.len());
+        assert_eq!(summary.response_size, msg1.len() + msg2.len());
+        let detail = service.proxy.get_detail(&summary.id).unwrap();
+        assert_eq!(detail.ws_messages.len(), 3);
+        assert_eq!(
+            detail.ws_messages[0].text,
+            "{\"event\":\"greeting\",\"payload\":\"hellohello\"}"
+        );
+        assert!(!detail.ws_messages[0].binary && !detail.ws_messages[0].truncated);
+        assert_eq!(
+            detail.ws_messages[1].text,
+            "{\"event\":\"greeting\",\"payload\":\"hellohello!\"}"
+        );
+        assert_eq!(
+            detail.ws_messages[2].text,
+            "client-compressed-search-needle"
+        );
+
+        let search = service
+            .dispatch(
+                "SearchSniffSessions",
+                &[json!({"query": "search-needle", "scopes": ["ws"]})],
+            )
+            .await
+            .unwrap();
+        assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transparent_shim_blocks_import_while_live_and_flushes_ws_on_desktop_shutdown() {
+    timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(dir.path().into());
+        let service = CaptureService::isolated(ctx.clone());
+        let snap_path = dir.path().join("empty.json");
+        service
+            .proxy
+            .store
+            .write_snapshot_to_file(&snap_path, None)
+            .unwrap();
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let shim_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        service
+            .redir
+            .start(
+                service.proxy.clone(),
+                shim_port,
+                false,
+                mercury_capture::redir::filter::RedirectFilter::default(),
+            )
+            .await
+            .unwrap();
+
+        // Import must refuse to run while transparent shim is active, even if main proxy listener is stopped.
+        assert!(
+            service
+                .dispatch("ImportSniffSessionsPath", &[json!(snap_path)])
+                .await
+                .is_err()
+        );
+
+        let mut client = TcpStream::connect(("127.0.0.1", shim_port)).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let (mut server, _) = origin.accept().await.unwrap();
+        assert!(read_header(&mut server).await.starts_with("GET /ws HTTP/1.1"));
+        server
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        assert!(read_header(&mut client).await.starts_with("HTTP/1.1 101"));
+        send(&mut server, &mut client, b"\x81\x0btransparent").await;
+
+        // Synchronous desktop window close must drain redir's session finalizers too.
+        service.shutdown();
+        let row = service.proxy.get_captures().pop().unwrap();
+        assert_eq!(row.ws_retained_count, 1);
+        drop(service);
+        let reopened = CaptureService::isolated(ctx);
+        assert_eq!(
+            reopened.proxy.get_detail(&row.id).unwrap().ws_messages[0].text,
+            "transparent"
+        );
+    })
+    .await
+    .unwrap();
+}

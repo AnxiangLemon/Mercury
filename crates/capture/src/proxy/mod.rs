@@ -86,6 +86,11 @@ pub struct TransparentTarget {
 
 type BatchCallback = Arc<dyn Fn(Vec<CaptureSummary>) + Send + Sync>;
 type WarnCallback = Arc<dyn Fn(String) + Send + Sync>;
+type DrainingCallback = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(crate) type ShutdownTask = (
+    Option<tokio::runtime::Handle>,
+    Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>,
+);
 
 #[derive(Default)]
 struct LastRequest {
@@ -123,6 +128,7 @@ pub struct CaptureManager {
     summaries: Arc<Mutex<BTreeMap<String, CaptureSummary>>>,
     on_batch: Mutex<Option<BatchCallback>>,
     on_warn: Mutex<Option<WarnCallback>>,
+    external_draining: Mutex<Option<DrainingCallback>>,
 }
 
 impl CaptureManager {
@@ -217,6 +223,7 @@ impl CaptureManager {
             summaries: summaries.clone(),
             on_batch: Mutex::new(None),
             on_warn: Mutex::new(None),
+            external_draining: Mutex::new(None),
         });
 
         // A task is queried explicitly. Do not queue its URLs or start a batch publisher.
@@ -269,6 +276,19 @@ impl CaptureManager {
 
     pub fn set_on_warn(&self, cb: impl Fn(String) + Send + Sync + 'static) {
         *self.on_warn.lock() = Some(Arc::new(cb));
+    }
+
+    pub(crate) fn set_external_draining(&self, cb: impl Fn() -> bool + Send + Sync + 'static) {
+        *self.external_draining.lock() = Some(Arc::new(cb));
+    }
+
+    pub(super) fn has_draining_work(&self, session: Option<&session::Session>) -> bool {
+        session.is_some_and(session::Session::draining)
+            || self
+                .external_draining
+                .lock()
+                .as_ref()
+                .is_some_and(|check| check())
     }
 
     fn emit_batch(&self, batch: Vec<CaptureSummary>) {
@@ -559,12 +579,23 @@ impl CaptureManager {
     // Desktop close/exit callbacks are synchronous. Let the application's
     // worker runtime finish queued writes before it is torn down.
     pub(crate) fn stop_for_shutdown(&self) {
+        self.stop_for_shutdown_with(None);
+    }
+
+    pub(crate) fn stop_for_shutdown_with(&self, extra: Option<ShutdownTask>) {
         use tokio::runtime::{Handle, RuntimeFlavor};
         let (result, previous) = self.begin_stop(None);
         if let Err(err) = result {
             self.emit_warn(err);
         }
-        let (Some(run), Some(runtime)) = (previous, self.runtime_handle()) else {
+        let (extra_rt, extra_drain) = match extra {
+            Some((rt, fut)) => (rt, Some(fut)),
+            None => (None, None),
+        };
+        if previous.is_none() && extra_drain.is_none() {
+            return;
+        }
+        let Some(runtime) = self.runtime_handle().or(extra_rt) else {
             return;
         };
         // A synchronous caller cannot pump its own single-thread executor.
@@ -574,7 +605,21 @@ impl CaptureManager {
         }
         let (done, wait) = std::sync::mpsc::sync_channel(1);
         runtime.spawn(async move {
-            let _ = done.send(run.drain().await);
+            let (proxy_res, extra_res) = tokio::join!(
+                async {
+                    match previous {
+                        Some(run) => run.drain().await,
+                        None => Ok(()),
+                    }
+                },
+                async {
+                    match extra_drain {
+                        Some(fut) => fut.await,
+                        None => Ok(()),
+                    }
+                },
+            );
+            let _ = done.send(proxy_res.and(extra_res));
         });
         let finish = || wait.recv_timeout(std::time::Duration::from_secs(6));
         let drained = match Handle::try_current() {
@@ -709,12 +754,8 @@ impl CaptureManager {
         let host = self.host();
         // A stop timeout only ends the caller's wait. Finalizers can still
         // commit data, so a stopped listener need not imply a final snapshot.
-        let draining = !running
-            && self
-                .session
-                .lock()
-                .as_ref()
-                .is_some_and(session::Session::draining);
+        let session = self.session.lock().clone();
+        let draining = !running && self.has_draining_work(session.as_ref());
         let (request_count, last_request) = {
             let last = self.last_request.read();
             (
@@ -789,6 +830,10 @@ impl CaptureManager {
         let pinned_cnt = self.auto_pinned_hosts.read().len();
         if pinned_cnt > 0 {
             results.push(format!("i 已自动透传 {pinned_cnt} 个 Pinning 域名"));
+        }
+
+        if sys.state == "active" && self.sysproxy.pac_enabled() == Some(true) {
+            results.push("! 系统已配置 PAC 自动脚本，可能优先于本地代理生效".into());
         }
 
         if sys.state == "active"
@@ -1438,7 +1483,9 @@ impl CaptureManager {
         let is_ws_upgrade = is_websocket_upgrade(req.headers());
         let mut method_str = req.method().as_str().to_owned();
         let mut full_url = build_full_url(req.uri(), req.headers(), origin.as_ref());
+        let initial_url = full_url.clone();
         let mut req_headers = header_map_to_btree(req.headers());
+        let initial_host_hdr = find_header(&req_headers, "host");
 
         let client_upgrade = if is_ws_upgrade {
             Some(hyper::upgrade::on(&mut req))
@@ -1650,6 +1697,23 @@ impl CaptureManager {
         let hyper_method = Method::from_bytes(method_str.as_bytes()).unwrap_or(Method::GET);
 
         let mut out_req_builder = Request::builder().method(hyper_method).uri(uri);
+        let default_authority = match (target_scheme.as_str(), target_port) {
+            ("http", 80) | ("https", 443) if target_host.contains(':') => {
+                format!("[{target_host}]")
+            }
+            ("http", 80) | ("https", 443) => target_host.clone(),
+            _ => upstream::format_host_port(&target_host, target_port),
+        };
+        let url_authority_changed = Url::parse(&initial_url).ok().map(|u| {
+            let h = u.host_str().unwrap_or("").trim_matches(['[', ']']);
+            (
+                h.to_ascii_lowercase(),
+                u.port_or_known_default()
+                    .unwrap_or(if u.scheme() == "https" { 443 } else { 80 }),
+            )
+        }) != Some((target_host.to_ascii_lowercase(), target_port));
+        let edited_host_hdr = find_header(&req_headers, "host");
+        let host_explicitly_edited = edited_host_hdr != initial_host_hdr;
         let mut headers = wire_headers(&original_req_headers, &req_headers, is_ws_upgrade);
         for key in [
             "proxy-connection",
@@ -1659,9 +1723,17 @@ impl CaptureManager {
         ] {
             headers.remove(key);
         }
-        if !is_ws_upgrade {
+        // When a rule remaps the target URL without overriding Host, derive Host
+        // from the new target. Preserve explicit Host edits and virtual-host headers.
+        if !is_ws_upgrade && url_authority_changed && !host_explicitly_edited {
             headers.remove(http::header::HOST);
+            remove_header_ci(&mut req_headers, "host");
+            req_headers.insert("Host".into(), default_authority.clone());
         }
+        let has_custom_host = headers
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| !h.trim().eq_ignore_ascii_case(&default_authority));
         if upload.is_some()
             && let Some(len) = original_req_headers.get(http::header::CONTENT_LENGTH)
         {
@@ -1670,7 +1742,10 @@ impl CaptureManager {
         if let Some(h) = out_req_builder.headers_mut() {
             *h = headers;
         }
-        let allow_h2 = target_scheme == "https" && !is_ws_upgrade && http_version == "HTTP2";
+        let allow_h2 = target_scheme == "https"
+            && !is_ws_upgrade
+            && http_version == "HTTP2"
+            && !has_custom_host;
         let mut upload_size = req_body_bytes.len();
         let upstream = if let Some(stream) = upload {
             let sample = Arc::new(Mutex::new(Sample::new(upload_budget.as_ref())));
@@ -1796,17 +1871,23 @@ impl CaptureManager {
             let ws_seq = ws_cap.seq;
             let admitted = self.record_capture_for_run(ws_cap, activity.run).await;
 
+            let ws_deflate = ws::WsDeflateConfig::from_response_headers(&original_resp_headers);
             let mgr = self.clone();
             if let Some(client_up) = client_upgrade {
                 session::spawn(async move {
                     let _activity = activity;
                     if let (Ok(c_io), Ok(s_io)) = tokio::join!(client_up, server_upgrade) {
                         let writer = admitted.then(|| ws_writer::start(mgr, session_id, ws_seq));
-                        ws::relay_websocket(TokioIo::new(c_io), TokioIo::new(s_io), move |frame| {
-                            if let Some(writer) = &writer {
-                                writer.push(frame);
-                            }
-                        })
+                        ws::relay_websocket_with_deflate(
+                            TokioIo::new(c_io),
+                            TokioIo::new(s_io),
+                            ws_deflate,
+                            move |frame| {
+                                if let Some(writer) = &writer {
+                                    writer.push(frame);
+                                }
+                            },
+                        )
                         .await;
                     }
                 });
